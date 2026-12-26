@@ -1,4 +1,13 @@
-import { Download, FilePlus, FolderGit2, Pencil, Trash2, Upload, X } from 'lucide-react';
+import {
+  Download,
+  FilePlus,
+  FolderGit2,
+  GitCommitHorizontal,
+  Pencil,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
 import { detectLanguage, getLanguageShortTag } from '../lib/language.ts';
 import type { ProjectFile } from '../types.ts';
 
@@ -14,6 +23,7 @@ interface FileDrawerProps {
   onRequestImportZip: () => void;
   onExportZip: () => void;
   onRequestImportGitHub: () => void;
+  onRequestPushGitHub: () => void;
   isGitHubConnected: boolean;
   isBusy: boolean;
 }
@@ -30,6 +40,7 @@ export function FileDrawer({
   onRequestImportZip,
   onExportZip,
   onRequestImportGitHub,
+  onRequestPushGitHub,
   isGitHubConnected,
   isBusy,
 }: FileDrawerProps) {
@@ -135,15 +146,38 @@ export function FileDrawer({
       </div>
 
       <div className="shrink-0 space-y-2 border-t border-slate-200 p-3 pb-safe dark:border-[#2b323b]">
-        <button
-          type="button"
-          onClick={onRequestImportGitHub}
-          disabled={isBusy}
-          className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50 dark:border-[#2b323b] dark:bg-[#1c2128] dark:text-[#e6edf3] dark:hover:bg-[#262c36] whitespace-nowrap"
-        >
-          <FolderGit2 className="h-4 w-4 shrink-0" />
-          {isGitHubConnected ? 'Import from GitHub' : 'Connect GitHub'}
-        </button>
+        {isGitHubConnected ? (
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={onRequestImportGitHub}
+              disabled={isBusy}
+              className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50 dark:border-[#2b323b] dark:bg-[#1c2128] dark:text-[#e6edf3] dark:hover:bg-[#262c36] whitespace-nowrap"
+            >
+              <FolderGit2 className="h-4 w-4 shrink-0" />
+              Import GitHub
+            </button>
+            <button
+              type="button"
+              onClick={onRequestPushGitHub}
+              disabled={isBusy}
+              className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50 dark:border-[#2b323b] dark:bg-[#1c2128] dark:text-[#e6edf3] dark:hover:bg-[#262c36] whitespace-nowrap"
+            >
+              <GitCommitHorizontal className="h-4 w-4 shrink-0" />
+              Push changes
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={onRequestImportGitHub}
+            disabled={isBusy}
+            className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50 dark:border-[#2b323b] dark:bg-[#1c2128] dark:text-[#e6edf3] dark:hover:bg-[#262c36] whitespace-nowrap"
+          >
+            <FolderGit2 className="h-4 w-4 shrink-0" />
+            Connect GitHub
+          </button>
+        )}
         <div className="grid grid-cols-2 gap-2">
           <button
             type="button"

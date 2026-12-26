@@ -49,3 +49,31 @@ export interface GitHubImportResult {
   skipped: string[];
   truncated: boolean;
 }
+
+export interface GitHubPushFileChange {
+  path: string;
+  content: string;
+  status: 'added' | 'modified';
+}
+
+export type GitHubPushPreview =
+  | {
+      status: 'diverged';
+      remoteHeadSha: string;
+    }
+  | {
+      status: 'ready';
+      baseCommitSha: string;
+      baseTreeSha: string;
+      added: GitHubPushFileChange[];
+      modified: GitHubPushFileChange[];
+      missingRemote: string[];
+      truncated: boolean;
+    };
+
+export interface GitHubPushResult {
+  repo: GitHubLinkedRepo;
+  commitSha: string;
+  filesPushed: number;
+  filesDeleted: number;
+}

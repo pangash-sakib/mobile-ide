@@ -14,6 +14,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CodeEditor } from './components/CodeEditor.tsx';
 import { FileDrawer } from './components/FileDrawer.tsx';
 import { GitHubImportModal } from './components/GitHubImportModal.tsx';
+import { GitHubPushModal } from './components/GitHubPushModal.tsx';
 import { Modal } from './components/Modal.tsx';
 import { SettingsModal } from './components/SettingsModal.tsx';
 import {
@@ -39,6 +40,7 @@ import type {
   GitHubConnection,
   GitHubImportResult,
   GitHubLinkedRepo,
+  GitHubPushResult,
   ParsedZipResult,
   ProjectFile,
   SaveStatus,
@@ -52,6 +54,7 @@ type ActiveModal =
   | { type: 'import'; zipName: string; parsed: ParsedZipResult }
   | { type: 'settings' }
   | { type: 'github-import' }
+  | { type: 'github-push' }
   | null;
 
 interface Notice {
@@ -276,6 +279,46 @@ export default function App() {
     }
     setModal({ type: 'github-import' });
   }, [githubConnection]);
+
+  const handleRequestPushGitHub = useCallback(() => {
+    setDrawerOpen(false);
+    if (!githubConnection) {
+      setModal({ type: 'settings' });
+      return;
+    }
+    setModal({ type: 'github-push' });
+  }, [githubConnection]);
+
+  const getLatestFiles = useCallback(async () => {
+    await flushPendingSaves();
+    return filesRef.current;
+  }, [flushPendingSaves]);
+
+  const handleGitHubPushed = useCallback(
+    async (result: GitHubPushResult) => {
+      await setMeta(META_KEYS.GITHUB_REPO, result.repo);
+      setGithubRepo(result.repo);
+      setModal(null);
+
+      const parts: string[] = [];
+      if (result.filesPushed > 0) {
+        parts.push(
+          `${result.filesPushed} ${result.filesPushed === 1 ? 'file' : 'files'} pushed`
+        );
+      }
+      if (result.filesDeleted > 0) {
+        parts.push(
+          `${result.filesDeleted} ${result.filesDeleted === 1 ? 'file' : 'files'} deleted`
+        );
+      }
+      const shortSha = result.commitSha.slice(0, 7);
+      showNotice(
+        'info',
+        `Pushed ${shortSha} to ${result.repo.owner}/${result.repo.repo} (${result.repo.branch}): ${parts.join(', ')}.`
+      );
+    },
+    [showNotice]
+  );
 
   const handleGitHubImportMerge = useCallback(
     async (result: GitHubImportResult, overwriteMatches: boolean) => {
@@ -684,6 +727,7 @@ export default function App() {
           onRequestImportZip={handleRequestImportZip}
           onExportZip={handleExportZip}
           onRequestImportGitHub={handleRequestImportGitHub}
+          onRequestPushGitHub={handleRequestPushGitHub}
           isGitHubConnected={Boolean(githubConnection)}
           isBusy={isZipBusy}
         />
@@ -1045,6 +1089,18 @@ export default function App() {
           onClose={() => setModal(null)}
           onMerge={handleGitHubImportMerge}
           onReplaceAll={handleGitHubImportReplaceAll}
+        />
+      )}
+
+      {/* GitHub commit & push modal (Task 2 Part C) */}
+      {modal?.type === 'github-push' && githubConnection && (
+        <GitHubPushModal
+          token={githubConnection.token}
+          linkedRepo={githubRepo}
+          getLatestFiles={getLatestFiles}
+          onClose={() => setModal(null)}
+          onOpenImport={() => setModal({ type: 'github-import' })}
+          onPushed={handleGitHubPushed}
         />
       )}
     </div>
