@@ -21,3 +21,31 @@ export interface GitHubConnection {
   username: string;
   connectedAt: number;
 }
+
+export interface GitHubRepo {
+  id: number;
+  owner: string;
+  name: string;
+  fullName: string;
+  defaultBranch: string;
+  isPrivate: boolean;
+}
+
+export interface GitHubBranch {
+  name: string;
+  commitSha: string;
+}
+
+export interface GitHubLinkedRepo {
+  owner: string;
+  repo: string;
+  branch: string;
+  commitSha: string;
+}
+
+export interface GitHubImportResult {
+  repo: GitHubLinkedRepo;
+  files: Array<{ path: string; content: string }>;
+  skipped: string[];
+  truncated: boolean;
+}

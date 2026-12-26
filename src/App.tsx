@@ -13,6 +13,7 @@ import type { ChangeEvent, FormEvent } from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CodeEditor } from './components/CodeEditor.tsx';
 import { FileDrawer } from './components/FileDrawer.tsx';
+import { GitHubImportModal } from './components/GitHubImportModal.tsx';
 import { Modal } from './components/Modal.tsx';
 import { SettingsModal } from './components/SettingsModal.tsx';
 import {
@@ -36,6 +37,8 @@ import {
 import { exportProjectAsZip, parseZipFile } from './lib/zip.ts';
 import type {
   GitHubConnection,
+  GitHubImportResult,
+  GitHubLinkedRepo,
   ParsedZipResult,
   ProjectFile,
   SaveStatus,
@@ -48,6 +51,7 @@ type ActiveModal =
   | { type: 'delete'; file: ProjectFile }
   | { type: 'import'; zipName: string; parsed: ParsedZipResult }
   | { type: 'settings' }
+  | { type: 'github-import' }
   | null;
 
 interface Notice {
@@ -71,6 +75,7 @@ export default function App() {
   const [formError, setFormError] = useState<string | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [githubConnection, setGithubConnection] = useState<GitHubConnection | null>(null);
+  const [githubRepo, setGithubRepo] = useState<GitHubLinkedRepo | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const pathInputRef = useRef<HTMLInputElement | null>(null);
@@ -122,12 +127,14 @@ export default function App() {
 
     async function init() {
       try {
-        const [loadedFiles, savedActiveId, savedTheme, savedGitHub] = await Promise.all([
-          loadInitialFiles(),
-          getMeta<string>(META_KEYS.ACTIVE_FILE_ID),
-          getMeta<ThemeMode>(META_KEYS.THEME),
-          getMeta<GitHubConnection>(META_KEYS.GITHUB_CONNECTION),
-        ]);
+        const [loadedFiles, savedActiveId, savedTheme, savedGitHub, savedGitHubRepo] =
+          await Promise.all([
+            loadInitialFiles(),
+            getMeta<string>(META_KEYS.ACTIVE_FILE_ID),
+            getMeta<ThemeMode>(META_KEYS.THEME),
+            getMeta<GitHubConnection>(META_KEYS.GITHUB_CONNECTION),
+            getMeta<GitHubLinkedRepo>(META_KEYS.GITHUB_REPO),
+          ]);
 
         if (cancelled) return;
 
@@ -141,6 +148,15 @@ export default function App() {
           typeof savedGitHub.username === 'string'
         ) {
           setGithubConnection(savedGitHub);
+        }
+        if (
+          savedGitHubRepo &&
+          typeof savedGitHubRepo.owner === 'string' &&
+          typeof savedGitHubRepo.repo === 'string' &&
+          typeof savedGitHubRepo.branch === 'string' &&
+          typeof savedGitHubRepo.commitSha === 'string'
+        ) {
+          setGithubRepo(savedGitHubRepo);
         }
 
         const matchedActive = loadedFiles.find((f) => f.id === savedActiveId);
@@ -243,10 +259,109 @@ export default function App() {
   );
 
   const handleGitHubDisconnect = useCallback(async () => {
-    await deleteMeta(META_KEYS.GITHUB_CONNECTION);
+    await Promise.all([
+      deleteMeta(META_KEYS.GITHUB_CONNECTION),
+      deleteMeta(META_KEYS.GITHUB_REPO),
+    ]);
     setGithubConnection(null);
+    setGithubRepo(null);
     showNotice('info', 'Disconnected from GitHub.');
   }, [showNotice]);
+
+  const handleRequestImportGitHub = useCallback(() => {
+    setDrawerOpen(false);
+    if (!githubConnection) {
+      setModal({ type: 'settings' });
+      return;
+    }
+    setModal({ type: 'github-import' });
+  }, [githubConnection]);
+
+  const handleGitHubImportMerge = useCallback(
+    async (result: GitHubImportResult, overwriteMatches: boolean) => {
+      await flushPendingSaves();
+
+      const current = filesRef.current;
+      const byLowerPath = new Map(current.map((f) => [f.path.toLowerCase(), f]));
+      const nextMap = new Map(current.map((f) => [f.id, f]));
+      const toSave: ProjectFile[] = [];
+      let addedCount = 0;
+      let updatedCount = 0;
+      let skippedConflicts = 0;
+
+      for (const incoming of result.files) {
+        const existing = byLowerPath.get(incoming.path.toLowerCase());
+        if (existing) {
+          if (overwriteMatches) {
+            const updated: ProjectFile = {
+              ...existing,
+              path: incoming.path,
+              content: incoming.content,
+              updatedAt: Date.now(),
+            };
+            nextMap.set(updated.id, updated);
+            toSave.push(updated);
+            updatedCount++;
+          } else {
+            skippedConflicts++;
+          }
+        } else {
+          const created = makeFile(incoming.path, incoming.content);
+          nextMap.set(created.id, created);
+          toSave.push(created);
+          addedCount++;
+        }
+      }
+
+      await putFilesBulk(toSave);
+      await setMeta(META_KEYS.GITHUB_REPO, result.repo);
+
+      const sorted = sortFiles(Array.from(nextMap.values()));
+      setFiles(sorted);
+      setGithubRepo(result.repo);
+      if (!activeFileId && sorted.length > 0) {
+        persistActiveFileId(sorted[0].id);
+      }
+      setModal(null);
+      setSaveStatus('saved');
+
+      const parts: string[] = [];
+      if (addedCount > 0) parts.push(`added ${addedCount}`);
+      if (updatedCount > 0) parts.push(`updated ${updatedCount}`);
+      if (skippedConflicts > 0) parts.push(`kept ${skippedConflicts} existing`);
+      showNotice(
+        'info',
+        parts.length > 0
+          ? `Imported from ${result.repo.owner}/${result.repo.repo}: ${parts.join(', ')}.`
+          : 'No new files were imported from GitHub.'
+      );
+    },
+    [activeFileId, flushPendingSaves, persistActiveFileId, showNotice]
+  );
+
+  const handleGitHubImportReplaceAll = useCallback(
+    async (result: GitHubImportResult) => {
+      await flushPendingSaves();
+      pendingSavesRef.current.clear();
+
+      const fresh = sortFiles(
+        result.files.map((item) => makeFile(item.path, item.content))
+      );
+      await replaceAllFiles(fresh);
+      await setMeta(META_KEYS.GITHUB_REPO, result.repo);
+
+      setFiles(fresh);
+      setGithubRepo(result.repo);
+      persistActiveFileId(fresh[0]?.id ?? null);
+      setModal(null);
+      setSaveStatus('saved');
+      showNotice(
+        'info',
+        `Replaced local project with ${fresh.length} ${fresh.length === 1 ? 'file' : 'files'} from ${result.repo.owner}/${result.repo.repo} (${result.repo.branch}).`
+      );
+    },
+    [flushPendingSaves, persistActiveFileId, showNotice]
+  );
 
   const handleOpenFile = useCallback(
     (id: string) => {
@@ -568,6 +683,8 @@ export default function App() {
           onRequestDelete={openDeleteModal}
           onRequestImportZip={handleRequestImportZip}
           onExportZip={handleExportZip}
+          onRequestImportGitHub={handleRequestImportGitHub}
+          isGitHubConnected={Boolean(githubConnection)}
           isBusy={isZipBusy}
         />
 
@@ -915,6 +1032,19 @@ export default function App() {
           onClose={() => setModal(null)}
           onConnect={handleGitHubConnect}
           onDisconnect={handleGitHubDisconnect}
+        />
+      )}
+
+      {/* GitHub import modal (Task 2 Part B) */}
+      {modal?.type === 'github-import' && githubConnection && (
+        <GitHubImportModal
+          token={githubConnection.token}
+          lastRepo={githubRepo}
+          existingPaths={files.map((f) => f.path)}
+          hasLocalFiles={files.length > 0}
+          onClose={() => setModal(null)}
+          onMerge={handleGitHubImportMerge}
+          onReplaceAll={handleGitHubImportReplaceAll}
         />
       )}
     </div>

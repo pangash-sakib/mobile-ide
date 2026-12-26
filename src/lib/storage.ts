@@ -12,6 +12,7 @@ export const META_KEYS = {
   ACTIVE_FILE_ID: 'activeFileId',
   THEME: 'theme',
   GITHUB_CONNECTION: 'githubConnection',
+  GITHUB_REPO: 'githubRepo',
 } as const;
 
 let dbPromise: Promise<IDBDatabase> | null = null;
