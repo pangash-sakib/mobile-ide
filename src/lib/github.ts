@@ -1,5 +1,6 @@
 import type {
   GitHubBranch,
+  GitHubImportProgress,
   GitHubImportResult,
   GitHubLinkedRepo,
   GitHubPushFileChange,
@@ -14,6 +15,8 @@ const GITHUB_API_BASE = 'https://api.github.com';
 const GITHUB_API_VERSION = '2022-11-28';
 const MAX_FILE_BYTES = 1_000_000;
 const BLOB_FETCH_CONCURRENCY = 6;
+const MAX_DOWNLOAD_RETRIES = 3;
+const RETRY_BASE_DELAY_MS = 800;
 
 const BINARY_EXTENSIONS = new Set([
   '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico', '.avif', '.tiff', '.psd',
@@ -37,11 +40,124 @@ interface GitTreeEntry {
   size?: number;
 }
 
+export class ImportCancelledError extends Error {
+  constructor() {
+    super('Import cancelled. Your existing files were not changed.');
+    this.name = 'ImportCancelledError';
+  }
+}
+
 class GitHubApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  retryable: boolean;
+  rateLimitWaitMs: number | null;
+  constructor(
+    status: number,
+    message: string,
+    options?: { retryable?: boolean; rateLimitWaitMs?: number | null }
+  ) {
     super(message);
     this.status = status;
+    this.retryable = options?.retryable ?? false;
+    this.rateLimitWaitMs = options?.rateLimitWaitMs ?? null;
+  }
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === 'AbortError';
+}
+
+function parseRetryAfterMs(response: Response): number | null {
+  const retryAfter = response.headers.get('Retry-After');
+  if (retryAfter) {
+    const trimmed = retryAfter.trim();
+    if (/^\d+$/.test(trimmed)) {
+      return Math.max(1000, Number(trimmed) * 1000 + 500);
+    }
+    const parsedDate = Date.parse(trimmed);
+    if (!Number.isNaN(parsedDate)) {
+      return Math.max(1000, parsedDate - Date.now() + 500);
+    }
+  }
+  return null;
+}
+
+async function detectRateLimitWaitMs(response: Response): Promise<number | null> {
+  const retryAfterMs = parseRetryAfterMs(response);
+  if (retryAfterMs !== null) {
+    return retryAfterMs;
+  }
+
+  const remaining = response.headers.get('X-RateLimit-Remaining');
+  if (response.status === 429 || remaining === '0') {
+    const reset = response.headers.get('X-RateLimit-Reset');
+    if (reset && /^\d+$/.test(reset.trim())) {
+      return Math.max(1000, Number(reset.trim()) * 1000 - Date.now() + 500);
+    }
+    return response.status === 429 ? 15_000 : 60_000;
+  }
+
+  if (response.status === 403) {
+    try {
+      const cloned = response.clone();
+      const body = (await cloned.json()) as { message?: unknown };
+      if (
+        typeof body.message === 'string' &&
+        /rate limit|abuse detection/i.test(body.message)
+      ) {
+        return 60_000;
+      }
+    } catch {
+      // Ignore non-JSON error body
+    }
+  }
+
+  return null;
+}
+
+function formatWaitDuration(ms: number): string {
+  const totalSeconds = Math.max(1, Math.ceil(ms / 1000));
+  if (totalSeconds < 60) {
+    return `${totalSeconds}s`;
+  }
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new ImportCancelledError());
+  }
+  return new Promise<void>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(new ImportCancelledError());
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function waitWithCountdown(
+  waitMs: number,
+  signal: AbortSignal | undefined,
+  onTick: (remainingMs: number) => void
+): Promise<void> {
+  const targetTime = Date.now() + waitMs;
+  while (true) {
+    if (signal?.aborted) {
+      throw new ImportCancelledError();
+    }
+    const remaining = targetTime - Date.now();
+    if (remaining <= 0) {
+      return;
+    }
+    onTick(remaining);
+    await sleepWithAbort(Math.min(1000, remaining), signal);
   }
 }
 
@@ -49,11 +165,16 @@ async function githubRequestJson<T>(
   rawToken: string,
   method: 'GET' | 'POST' | 'PATCH',
   apiPath: string,
-  body?: unknown
+  body?: unknown,
+  signal?: AbortSignal
 ): Promise<T> {
   const token = rawToken.trim();
   if (!token) {
     throw new Error('GitHub token is missing. Connect in Settings first.');
+  }
+
+  if (signal?.aborted) {
+    throw new ImportCancelledError();
   }
 
   const headers: Record<string, string> = {
@@ -71,9 +192,17 @@ async function githubRequestJson<T>(
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal,
     });
-  } catch {
-    throw new Error('Could not reach GitHub. Check your internet connection.');
+  } catch (err) {
+    if (signal?.aborted || isAbortError(err)) {
+      throw new ImportCancelledError();
+    }
+    throw new GitHubApiError(
+      0,
+      'Could not reach GitHub. Check your internet connection.',
+      { retryable: true }
+    );
   }
 
   if (response.status === 401) {
@@ -83,9 +212,17 @@ async function githubRequestJson<T>(
     );
   }
 
-  if (response.status === 403) {
+  if (response.status === 403 || response.status === 429) {
+    const rateLimitWaitMs = await detectRateLimitWaitMs(response);
+    if (rateLimitWaitMs !== null) {
+      throw new GitHubApiError(
+        response.status,
+        `GitHub rate limit reached. Try again in ${formatWaitDuration(rateLimitWaitMs)}.`,
+        { retryable: true, rateLimitWaitMs }
+      );
+    }
     throw new GitHubApiError(
-      403,
+      response.status,
       'Access denied by GitHub. Check the token permissions (Contents: Read and write) or rate limit.'
     );
   }
@@ -102,21 +239,36 @@ async function githubRequestJson<T>(
   }
 
   if (!response.ok) {
+    const isTransient =
+      response.status === 408 ||
+      response.status === 500 ||
+      response.status === 502 ||
+      response.status === 503 ||
+      response.status === 504;
     throw new GitHubApiError(
       response.status,
-      `GitHub request failed (status ${response.status}).`
+      `GitHub request failed (status ${response.status}).`,
+      { retryable: isTransient }
     );
   }
 
   try {
     return (await response.json()) as T;
   } catch {
-    throw new Error('Received an unexpected response from GitHub.');
+    throw new GitHubApiError(
+      response.status,
+      'Received an unexpected response from GitHub.',
+      { retryable: true }
+    );
   }
 }
 
-function githubGetJson<T>(rawToken: string, apiPath: string): Promise<T> {
-  return githubRequestJson<T>(rawToken, 'GET', apiPath);
+function githubGetJson<T>(
+  rawToken: string,
+  apiPath: string,
+  signal?: AbortSignal
+): Promise<T> {
+  return githubRequestJson<T>(rawToken, 'GET', apiPath, undefined, signal);
 }
 
 function encodeRefPath(branch: string): string {
@@ -291,14 +443,104 @@ export async function fetchRepositoryTextFiles(
   repo: string,
   branch: string,
   commitSha: string,
-  onProgress?: (done: number, total: number) => void
+  onProgress?: (progress: GitHubImportProgress) => void,
+  signal?: AbortSignal
 ): Promise<GitHubImportResult> {
   const safeOwner = encodeURIComponent(owner);
   const safeRepo = encodeURIComponent(repo);
 
-  const treeResponse = await githubGetJson<{ tree?: unknown; truncated?: unknown }>(
-    rawToken,
-    `/repos/${safeOwner}/${safeRepo}/git/trees/${encodeURIComponent(commitSha)}?recursive=1`
+  let rateLimitUntil = 0;
+
+  const waitForRateLimitIfNeeded = async (done: number, total: number) => {
+    while (rateLimitUntil > Date.now()) {
+      const waitMs = rateLimitUntil - Date.now();
+      await waitWithCountdown(waitMs, signal, (remainingMs) => {
+        onProgress?.({
+          done,
+          total,
+          phase: 'rate-limit',
+          message: `GitHub rate limit reached. Waiting ${formatWaitDuration(remainingMs)} before continuing...`,
+        });
+      });
+    }
+  };
+
+  const getWithRetries = async <T,>(
+    apiPath: string,
+    label: string,
+    getDone: () => number,
+    total: number
+  ): Promise<T> => {
+    for (let attempt = 0; attempt <= MAX_DOWNLOAD_RETRIES; attempt++) {
+      if (signal?.aborted) {
+        throw new ImportCancelledError();
+      }
+
+      await waitForRateLimitIfNeeded(getDone(), total);
+
+      try {
+        return await githubGetJson<T>(rawToken, apiPath, signal);
+      } catch (err) {
+        if (err instanceof ImportCancelledError || signal?.aborted || isAbortError(err)) {
+          throw new ImportCancelledError();
+        }
+
+        const isApiError = err instanceof GitHubApiError;
+        const canRetry = isApiError && err.retryable && attempt < MAX_DOWNLOAD_RETRIES;
+        if (!canRetry) {
+          const detail = err instanceof Error ? err.message : 'Download failed.';
+          throw new Error(
+            label
+              ? `Failed to download ${label} after ${attempt + 1} ${attempt === 0 ? 'attempt' : 'attempts'}: ${detail}`
+              : detail
+          );
+        }
+
+        if (err.rateLimitWaitMs !== null) {
+          const resumeAt = Date.now() + err.rateLimitWaitMs;
+          if (resumeAt > rateLimitUntil) {
+            rateLimitUntil = resumeAt;
+          }
+          await waitWithCountdown(
+            Math.max(1000, rateLimitUntil - Date.now()),
+            signal,
+            (remainingMs) => {
+              onProgress?.({
+                done: getDone(),
+                total,
+                phase: 'rate-limit',
+                message: `GitHub rate limit reached. Waiting ${formatWaitDuration(remainingMs)} before retrying ${label} (retry ${attempt + 1} of ${MAX_DOWNLOAD_RETRIES})...`,
+              });
+            }
+          );
+        } else {
+          const delayMs = RETRY_BASE_DELAY_MS * Math.pow(2, attempt);
+          onProgress?.({
+            done: getDone(),
+            total,
+            phase: 'retrying',
+            message: `Retrying ${label} (retry ${attempt + 1} of ${MAX_DOWNLOAD_RETRIES})...`,
+          });
+          await sleepWithAbort(delayMs, signal);
+        }
+      }
+    }
+
+    throw new Error(`Failed to download ${label}.`);
+  };
+
+  onProgress?.({
+    done: 0,
+    total: 0,
+    phase: 'tree',
+    message: 'Reading repository file list...',
+  });
+
+  const treeResponse = await getWithRetries<{ tree?: unknown; truncated?: unknown }>(
+    `/repos/${safeOwner}/${safeRepo}/git/trees/${encodeURIComponent(commitSha)}?recursive=1`,
+    'repository file list',
+    () => 0,
+    0
   );
 
   const rawEntries = Array.isArray(treeResponse.tree)
@@ -344,15 +586,26 @@ export async function fetchRepositoryTextFiles(
   const files: Array<{ path: string; content: string }> = [];
   let completed = 0;
 
-  onProgress?.(0, candidates.length);
+  onProgress?.({
+    done: 0,
+    total: candidates.length,
+    phase: 'downloading',
+    message: `Downloading text files (0 / ${candidates.length})...`,
+  });
 
   for (let i = 0; i < candidates.length; i += BLOB_FETCH_CONCURRENCY) {
+    if (signal?.aborted) {
+      throw new ImportCancelledError();
+    }
+
     const batch = candidates.slice(i, i + BLOB_FETCH_CONCURRENCY);
     const results = await Promise.all(
       batch.map(async (item) => {
-        const blob = await githubGetJson<{ content?: unknown; encoding?: unknown }>(
-          rawToken,
-          `/repos/${safeOwner}/${safeRepo}/git/blobs/${encodeURIComponent(item.sha)}`
+        const blob = await getWithRetries<{ content?: unknown; encoding?: unknown }>(
+          `/repos/${safeOwner}/${safeRepo}/git/blobs/${encodeURIComponent(item.sha)}`,
+          item.path,
+          () => completed,
+          candidates.length
         );
 
         if (blob.encoding !== 'base64' || typeof blob.content !== 'string') {
@@ -380,7 +633,12 @@ export async function fetchRepositoryTextFiles(
       }
     }
 
-    onProgress?.(completed, candidates.length);
+    onProgress?.({
+      done: completed,
+      total: candidates.length,
+      phase: 'downloading',
+      message: `Downloading text files (${completed} / ${candidates.length})...`,
+    });
   }
 
   return {

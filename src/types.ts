@@ -50,6 +50,13 @@ export interface GitHubImportResult {
   truncated: boolean;
 }
 
+export interface GitHubImportProgress {
+  done: number;
+  total: number;
+  phase: 'tree' | 'downloading' | 'retrying' | 'rate-limit';
+  message: string;
+}
+
 export interface GitHubPushFileChange {
   path: string;
   content: string;

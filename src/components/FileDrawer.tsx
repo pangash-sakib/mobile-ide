@@ -8,6 +8,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { detectLanguage, getLanguageShortTag } from '../lib/language.ts';
 import type { ProjectFile } from '../types.ts';
 
@@ -28,71 +29,101 @@ interface FileDrawerProps {
   isBusy: boolean;
 }
 
-export function FileDrawer({
+const ROW_HEIGHT = 48;
+const ROW_GAP = 2;
+const ROW_STRIDE = ROW_HEIGHT + ROW_GAP;
+const OVERSCAN = 8;
+const FALLBACK_VIEWPORT_HEIGHT = 560;
+
+function VirtualFileList({
   files,
   activeFileId,
-  isOpen,
-  onClose,
   onOpenFile,
-  onRequestCreate,
   onRequestRename,
   onRequestDelete,
-  onRequestImportZip,
-  onExportZip,
-  onRequestImportGitHub,
-  onRequestPushGitHub,
-  isGitHubConnected,
-  isBusy,
-}: FileDrawerProps) {
-  const fileCountLabel = files.length === 1 ? '1 file' : `${files.length} files`;
+}: {
+  files: ProjectFile[];
+  activeFileId: string | null;
+  onOpenFile: (id: string) => void;
+  onRequestRename: (file: ProjectFile) => void;
+  onRequestDelete: (file: ProjectFile) => void;
+}) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(FALLBACK_VIEWPORT_HEIGHT);
 
-  const panelContent = (
-    <div className="flex h-full flex-col bg-white text-slate-900 dark:bg-[#161b22] dark:text-[#e6edf3]">
-      <div className="flex h-14 shrink-0 items-center justify-between border-b border-slate-200 px-4 dark:border-[#2b323b]">
-        <div className="flex min-w-0 items-baseline gap-2">
-          <h2 className="text-sm font-semibold tracking-tight whitespace-nowrap shrink-0">
-            Files
-          </h2>
-          <span className="text-xs text-slate-500 tabular-nums dark:text-[#8b949e] whitespace-nowrap shrink-0">
-            {fileCountLabel}
-          </span>
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+
+    const measure = () => {
+      const h = el.clientHeight;
+      if (h > 0) {
+        setViewportHeight(h);
+      }
+    };
+
+    measure();
+
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+      }
+    };
+  }, []);
+
+  const handleScroll = useCallback(() => {
+    if (rafRef.current !== null) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      if (scrollRef.current) {
+        setScrollTop(scrollRef.current.scrollTop);
+      }
+    });
+  }, []);
+
+  const totalCount = files.length;
+  const totalHeight = totalCount * ROW_STRIDE;
+  const maxScrollTop = Math.max(0, totalHeight - viewportHeight);
+  const clampedScrollTop = Math.min(scrollTop, maxScrollTop);
+  const startIndex = Math.max(0, Math.floor(clampedScrollTop / ROW_STRIDE) - OVERSCAN);
+  const visibleCount = Math.ceil(viewportHeight / ROW_STRIDE) + OVERSCAN * 2;
+  const endIndex = Math.min(totalCount, startIndex + visibleCount);
+  const offsetY = startIndex * ROW_STRIDE;
+
+  return (
+    <div
+      ref={scrollRef}
+      onScroll={handleScroll}
+      className="min-h-0 flex-1 overflow-y-auto px-2 py-1"
+    >
+      {totalCount === 0 ? (
+        <div className="px-3 py-8 text-center text-sm text-slate-500 dark:text-[#8b949e]">
+          No files in this project.
         </div>
-
-        <button
-          type="button"
-          onClick={onClose}
-          className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-[#8b949e] dark:hover:bg-[#1c2128] dark:hover:text-[#e6edf3] lg:hidden"
-          aria-label="Close file list"
-        >
-          <X className="h-5 w-5" />
-        </button>
-      </div>
-
-      <div className="shrink-0 p-3 pb-2">
-        <button
-          type="button"
-          onClick={onRequestCreate}
-          className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-blue-700 active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500 whitespace-nowrap"
-        >
-          <FilePlus className="h-4 w-4 shrink-0" />
-          New file
-        </button>
-      </div>
-
-      <div className="min-h-0 flex-1 overflow-y-auto px-2 py-1">
-        {files.length === 0 ? (
-          <div className="px-3 py-8 text-center text-sm text-slate-500 dark:text-[#8b949e]">
-            No files in this project.
-          </div>
-        ) : (
-          <ul className="space-y-0.5" role="list">
-            {files.map((file) => {
+      ) : (
+        <div className="relative w-full" style={{ height: `${totalHeight}px` }}>
+          <ul
+            className="absolute left-0 right-0 top-0"
+            role="list"
+            style={{ transform: `translateY(${offsetY}px)` }}
+          >
+            {files.slice(startIndex, endIndex).map((file) => {
               const isActive = file.id === activeFileId;
               const langTag = getLanguageShortTag(detectLanguage(file.path));
               return (
                 <li
                   key={file.id}
-                  className={`flex min-h-[48px] items-center rounded-lg transition-colors ${
+                  style={{ height: `${ROW_HEIGHT}px`, marginBottom: `${ROW_GAP}px` }}
+                  className={`flex items-center rounded-lg transition-colors ${
                     isActive
                       ? 'bg-blue-50 text-blue-700 dark:bg-[#1f2a3a] dark:text-[#e6edf3]'
                       : 'text-slate-700 hover:bg-slate-100 dark:text-[#c9d1d9] dark:hover:bg-[#1c2128]'
@@ -101,7 +132,7 @@ export function FileDrawer({
                   <button
                     type="button"
                     onClick={() => onOpenFile(file.id)}
-                    className="flex min-h-[48px] min-w-0 flex-1 items-center gap-2.5 pl-3 pr-1 text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-blue-500 rounded-l-lg"
+                    className="flex h-full min-w-0 flex-1 items-center gap-2.5 pl-3 pr-1 text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-blue-500 rounded-l-lg"
                     title={file.path}
                   >
                     <span
@@ -142,8 +173,70 @@ export function FileDrawer({
               );
             })}
           </ul>
-        )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export const FileDrawer = memo(function FileDrawer({
+  files,
+  activeFileId,
+  isOpen,
+  onClose,
+  onOpenFile,
+  onRequestCreate,
+  onRequestRename,
+  onRequestDelete,
+  onRequestImportZip,
+  onExportZip,
+  onRequestImportGitHub,
+  onRequestPushGitHub,
+  isGitHubConnected,
+  isBusy,
+}: FileDrawerProps) {
+  const fileCountLabel = files.length === 1 ? '1 file' : `${files.length} files`;
+
+  const renderPanelContent = () => (
+    <div className="flex h-full flex-col bg-white text-slate-900 dark:bg-[#161b22] dark:text-[#e6edf3]">
+      <div className="flex h-14 shrink-0 items-center justify-between border-b border-slate-200 px-4 dark:border-[#2b323b]">
+        <div className="flex min-w-0 items-baseline gap-2">
+          <h2 className="text-sm font-semibold tracking-tight whitespace-nowrap shrink-0">
+            Files
+          </h2>
+          <span className="text-xs text-slate-500 tabular-nums dark:text-[#8b949e] whitespace-nowrap shrink-0">
+            {fileCountLabel}
+          </span>
+        </div>
+
+        <button
+          type="button"
+          onClick={onClose}
+          className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-[#8b949e] dark:hover:bg-[#1c2128] dark:hover:text-[#e6edf3] lg:hidden"
+          aria-label="Close file list"
+        >
+          <X className="h-5 w-5" />
+        </button>
       </div>
+
+      <div className="shrink-0 p-3 pb-2">
+        <button
+          type="button"
+          onClick={onRequestCreate}
+          className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-blue-700 active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500 whitespace-nowrap"
+        >
+          <FilePlus className="h-4 w-4 shrink-0" />
+          New file
+        </button>
+      </div>
+
+      <VirtualFileList
+        files={files}
+        activeFileId={activeFileId}
+        onOpenFile={onOpenFile}
+        onRequestRename={onRequestRename}
+        onRequestDelete={onRequestDelete}
+      />
 
       <div className="shrink-0 space-y-2 border-t border-slate-200 p-3 pb-safe dark:border-[#2b323b]">
         {isGitHubConnected ? (
@@ -206,7 +299,7 @@ export function FileDrawer({
     <>
       {/* Desktop persistent sidebar */}
       <aside className="hidden h-full w-72 shrink-0 border-r border-slate-200 dark:border-[#2b323b] lg:block">
-        {panelContent}
+        {renderPanelContent()}
       </aside>
 
       {/* Mobile slide-over drawer */}
@@ -227,9 +320,9 @@ export function FileDrawer({
             isOpen ? 'translate-x-0' : '-translate-x-full'
           }`}
         >
-          {panelContent}
+          {isOpen && renderPanelContent()}
         </aside>
       </div>
     </>
   );
-}
+});

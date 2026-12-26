@@ -4,9 +4,11 @@ import {
   fetchBranches,
   fetchRepositories,
   fetchRepositoryTextFiles,
+  ImportCancelledError,
 } from '../lib/github.ts';
 import type {
   GitHubBranch,
+  GitHubImportProgress,
   GitHubImportResult,
   GitHubLinkedRepo,
   GitHubRepo,
@@ -41,16 +43,19 @@ export function GitHubImportModal({
   const [loadingBranches, setLoadingBranches] = useState(false);
   const [loadingFiles, setLoadingFiles] = useState(false);
   const [applying, setApplying] = useState(false);
-  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
+  const [progress, setProgress] = useState<GitHubImportProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loadedResult, setLoadedResult] = useState<GitHubImportResult | null>(null);
 
   const mountedRef = useRef(true);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
     };
   }, []);
 
@@ -152,12 +157,32 @@ export function GitHubImportModal({
     return loadedResult.files.filter((f) => existingSet.has(f.path.toLowerCase())).length;
   }, [loadedResult, existingPaths]);
 
+  const handleCancelDownload = () => {
+    abortControllerRef.current?.abort();
+  };
+
+  const handleClose = () => {
+    if (loadingFiles) {
+      abortControllerRef.current?.abort();
+    }
+    onClose();
+  };
+
   const handleLoadFiles = async () => {
     if (!selectedRepo || !selectedBranch) return;
 
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     setLoadingFiles(true);
     setError(null);
-    setProgress({ done: 0, total: 0 });
+    setProgress({
+      done: 0,
+      total: 0,
+      phase: 'tree',
+      message: 'Reading repository file list...',
+    });
 
     try {
       const result = await fetchRepositoryTextFiles(
@@ -166,11 +191,12 @@ export function GitHubImportModal({
         selectedRepo.name,
         selectedBranch.name,
         selectedBranch.commitSha,
-        (done, total) => {
+        (nextProgress) => {
           if (mountedRef.current) {
-            setProgress({ done, total });
+            setProgress(nextProgress);
           }
-        }
+        },
+        controller.signal
       );
 
       if (!mountedRef.current) return;
@@ -183,8 +209,15 @@ export function GitHubImportModal({
       setLoadedResult(result);
     } catch (err) {
       if (!mountedRef.current) return;
-      setError(err instanceof Error ? err.message : 'Could not load files from GitHub.');
+      if (err instanceof ImportCancelledError) {
+        setError(err.message);
+      } else {
+        setError(err instanceof Error ? err.message : 'Could not load files from GitHub.');
+      }
     } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
       if (mountedRef.current) {
         setLoadingFiles(false);
         setProgress(null);
@@ -226,8 +259,11 @@ export function GitHubImportModal({
     }
   };
 
+  const progressFraction =
+    progress && progress.total > 0 ? Math.min(1, progress.done / progress.total) : 0;
+
   return (
-    <Modal title="Import from GitHub" onClose={onClose}>
+    <Modal title="Import from GitHub" onClose={handleClose}>
       {loadedResult ? (
         <div className="space-y-4">
           <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-sm dark:border-[#2b323b] dark:bg-[#0e1116]">
@@ -432,11 +468,31 @@ export function GitHubImportModal({
           )}
 
           {loadingFiles && progress && (
-            <p className="text-xs text-slate-500 tabular-nums dark:text-[#8b949e]">
-              {progress.total > 0
-                ? `Downloading text files (${progress.done} / ${progress.total})...`
-                : 'Reading repository file list...'}
-            </p>
+            <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-[#2b323b] dark:bg-[#0e1116]">
+              <div className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-[#c9d1d9]">
+                <span className="min-w-0 flex-1">{progress.message}</span>
+                {progress.total > 0 && (
+                  <span className="shrink-0 font-medium tabular-nums">
+                    {Math.round(progressFraction * 100)}%
+                  </span>
+                )}
+              </div>
+              {progress.total > 0 && (
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-[#2b323b]">
+                  <div
+                    className={`h-full w-full origin-left transition-transform duration-150 ${
+                      progress.phase === 'rate-limit'
+                        ? 'bg-amber-500'
+                        : 'bg-blue-600 dark:bg-blue-500'
+                    }`}
+                    style={{ transform: `scaleX(${progressFraction})` }}
+                  />
+                </div>
+              )}
+              <p className="text-[11px] text-slate-500 dark:text-[#8b949e]">
+                Your existing local files stay untouched until the entire import finishes and you confirm.
+              </p>
+            </div>
           )}
 
           {error && (
@@ -446,28 +502,38 @@ export function GitHubImportModal({
           )}
 
           <div className="flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={onClose}
-              disabled={loadingFiles}
-              className="min-h-[44px] rounded-lg border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50 dark:border-[#2b323b] dark:text-[#c9d1d9] dark:hover:bg-[#1c2128]"
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleLoadFiles()}
-              disabled={
-                loadingRepos ||
-                loadingBranches ||
-                loadingFiles ||
-                !selectedRepo ||
-                !selectedBranch
-              }
-              className="min-h-[44px] rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-blue-700 disabled:opacity-50"
-            >
-              {loadingFiles ? 'Loading...' : 'Load files'}
-            </button>
+            {loadingFiles ? (
+              <button
+                type="button"
+                onClick={handleCancelDownload}
+                className="min-h-[44px] rounded-lg border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-800 transition-colors hover:bg-slate-100 dark:border-[#30363d] dark:text-[#e6edf3] dark:hover:bg-[#1c2128]"
+              >
+                Cancel import
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={handleClose}
+                  className="min-h-[44px] rounded-lg border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-100 dark:border-[#2b323b] dark:text-[#c9d1d9] dark:hover:bg-[#1c2128]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleLoadFiles()}
+                  disabled={
+                    loadingRepos ||
+                    loadingBranches ||
+                    !selectedRepo ||
+                    !selectedBranch
+                  }
+                  className="min-h-[44px] rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-blue-700 disabled:opacity-50"
+                >
+                  Load files
+                </button>
+              </>
+            )}
           </div>
         </div>
       )}

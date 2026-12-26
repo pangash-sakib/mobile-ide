@@ -246,3 +246,24 @@ export async function loadInitialFiles(): Promise<ProjectFile[]> {
 
   return existing;
 }
+
+export async function requestPersistentStorage(): Promise<boolean> {
+  if (
+    typeof navigator === 'undefined' ||
+    !navigator.storage ||
+    typeof navigator.storage.persist !== 'function'
+  ) {
+    return false;
+  }
+
+  try {
+    const alreadyPersisted =
+      typeof navigator.storage.persisted === 'function'
+        ? await navigator.storage.persisted()
+        : false;
+    if (alreadyPersisted) return true;
+    return await navigator.storage.persist();
+  } catch {
+    return false;
+  }
+}

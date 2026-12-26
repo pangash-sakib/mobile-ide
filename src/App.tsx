@@ -33,6 +33,7 @@ import {
   putFile,
   putFilesBulk,
   replaceAllFiles,
+  requestPersistentStorage,
   setMeta,
 } from './lib/storage.ts';
 import { exportProjectAsZip, parseZipFile } from './lib/zip.ts';
@@ -85,9 +86,22 @@ export default function App() {
   const saveTimerRef = useRef<number | null>(null);
   const pendingSavesRef = useRef<Map<string, ProjectFile>>(new Map());
   const filesRef = useRef<ProjectFile[]>([]);
+  const filesByIdRef = useRef<Map<string, ProjectFile>>(new Map());
   const noticeTimerRef = useRef<number | null>(null);
 
-  filesRef.current = files;
+  const syncFilesState = useCallback((next: ProjectFile[]) => {
+    const nextMap = new Map<string, ProjectFile>();
+    for (const file of next) {
+      nextMap.set(file.id, file);
+    }
+    filesRef.current = next;
+    filesByIdRef.current = nextMap;
+    setFiles(next);
+  }, []);
+
+  const getCurrentFilesList = useCallback((): ProjectFile[] => {
+    return filesRef.current.map((file) => filesByIdRef.current.get(file.id) ?? file);
+  }, []);
 
   const showNotice = useCallback((kind: 'info' | 'error', message: string) => {
     setNotice({ kind, message });
@@ -112,7 +126,7 @@ export default function App() {
 
     try {
       await putFilesBulk(entries);
-      setSaveStatus('saved');
+      setSaveStatus(pendingSavesRef.current.size > 0 ? 'saving' : 'saved');
     } catch {
       setSaveStatus('error');
       showNotice('error', 'Could not save changes to browser storage.');
@@ -141,7 +155,8 @@ export default function App() {
 
         if (cancelled) return;
 
-        setFiles(loadedFiles);
+        syncFilesState(loadedFiles);
+        void requestPersistentStorage();
         if (savedTheme === 'light' || savedTheme === 'dark') {
           setTheme(savedTheme);
         }
@@ -181,7 +196,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [syncFilesState]);
 
   // Flush unsaved edits before tab hides or page closes
   useEffect(() => {
@@ -225,15 +240,25 @@ export default function App() {
     }
   }, [modal]);
 
-  const activeFile = useMemo(
-    () => files.find((f) => f.id === activeFileId) ?? null,
-    [files, activeFileId]
-  );
+  const activeFile = useMemo(() => {
+    if (!activeFileId) return null;
+    return filesByIdRef.current.get(activeFileId) ?? files.find((f) => f.id === activeFileId) ?? null;
+  }, [files, activeFileId]);
+
+  const activeFileContent = activeFileId
+    ? (filesByIdRef.current.get(activeFileId)?.content ?? activeFile?.content ?? '')
+    : '';
 
   const activeLanguage = useMemo(
     () => (activeFile ? detectLanguage(activeFile.path) : 'text'),
     [activeFile]
   );
+
+  const existingFilePaths = useMemo(() => files.map((f) => f.path), [files]);
+
+  const handleCloseDrawer = useCallback(() => {
+    setDrawerOpen(false);
+  }, []);
 
   const persistActiveFileId = useCallback((id: string | null) => {
     setActiveFileId(id);
@@ -291,8 +316,8 @@ export default function App() {
 
   const getLatestFiles = useCallback(async () => {
     await flushPendingSaves();
-    return filesRef.current;
-  }, [flushPendingSaves]);
+    return getCurrentFilesList();
+  }, [flushPendingSaves, getCurrentFilesList]);
 
   const handleGitHubPushed = useCallback(
     async (result: GitHubPushResult) => {
@@ -324,7 +349,7 @@ export default function App() {
     async (result: GitHubImportResult, overwriteMatches: boolean) => {
       await flushPendingSaves();
 
-      const current = filesRef.current;
+      const current = getCurrentFilesList();
       const byLowerPath = new Map(current.map((f) => [f.path.toLowerCase(), f]));
       const nextMap = new Map(current.map((f) => [f.id, f]));
       const toSave: ProjectFile[] = [];
@@ -358,9 +383,10 @@ export default function App() {
 
       await putFilesBulk(toSave);
       await setMeta(META_KEYS.GITHUB_REPO, result.repo);
+      void requestPersistentStorage();
 
       const sorted = sortFiles(Array.from(nextMap.values()));
-      setFiles(sorted);
+      syncFilesState(sorted);
       setGithubRepo(result.repo);
       if (!activeFileId && sorted.length > 0) {
         persistActiveFileId(sorted[0].id);
@@ -379,7 +405,7 @@ export default function App() {
           : 'No new files were imported from GitHub.'
       );
     },
-    [activeFileId, flushPendingSaves, persistActiveFileId, showNotice]
+    [activeFileId, flushPendingSaves, getCurrentFilesList, persistActiveFileId, showNotice, syncFilesState]
   );
 
   const handleGitHubImportReplaceAll = useCallback(
@@ -392,8 +418,9 @@ export default function App() {
       );
       await replaceAllFiles(fresh);
       await setMeta(META_KEYS.GITHUB_REPO, result.repo);
+      void requestPersistentStorage();
 
-      setFiles(fresh);
+      syncFilesState(fresh);
       setGithubRepo(result.repo);
       persistActiveFileId(fresh[0]?.id ?? null);
       setModal(null);
@@ -403,7 +430,7 @@ export default function App() {
         `Replaced local project with ${fresh.length} ${fresh.length === 1 ? 'file' : 'files'} from ${result.repo.owner}/${result.repo.repo} (${result.repo.branch}).`
       );
     },
-    [flushPendingSaves, persistActiveFileId, showNotice]
+    [flushPendingSaves, persistActiveFileId, showNotice, syncFilesState]
   );
 
   const handleOpenFile = useCallback(
@@ -417,7 +444,7 @@ export default function App() {
 
   const handleEditorChange = useCallback(
     (fileId: string, nextContent: string) => {
-      const target = filesRef.current.find((f) => f.id === fileId);
+      const target = filesByIdRef.current.get(fileId);
       if (!target || target.content === nextContent) return;
 
       const updated: ProjectFile = {
@@ -426,9 +453,9 @@ export default function App() {
         updatedAt: Date.now(),
       };
 
-      setFiles((prev) => prev.map((f) => (f.id === fileId ? updated : f)));
+      filesByIdRef.current.set(fileId, updated);
       pendingSavesRef.current.set(fileId, updated);
-      setSaveStatus('saving');
+      setSaveStatus((prev) => (prev === 'saving' ? prev : 'saving'));
 
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
@@ -472,7 +499,7 @@ export default function App() {
 
       try {
         await putFile(created);
-        setFiles((prev) => sortFiles([...prev, created]));
+        syncFilesState(sortFiles([...getCurrentFilesList(), created]));
         persistActiveFileId(created.id);
         setModal(null);
         setSaveStatus('saved');
@@ -480,7 +507,7 @@ export default function App() {
         setFormError('Could not save the new file.');
       }
     },
-    [flushPendingSaves, pathInput, persistActiveFileId]
+    [flushPendingSaves, getCurrentFilesList, pathInput, persistActiveFileId, syncFilesState]
   );
 
   const handleRenameSubmit = useCallback(
@@ -497,7 +524,7 @@ export default function App() {
       }
 
       await flushPendingSaves();
-      const latest = filesRef.current.find((f) => f.id === target.id) ?? target;
+      const latest = filesByIdRef.current.get(target.id) ?? target;
       const renamed: ProjectFile = {
         ...latest,
         path,
@@ -506,14 +533,16 @@ export default function App() {
 
       try {
         await putFile(renamed);
-        setFiles((prev) => sortFiles(prev.map((f) => (f.id === renamed.id ? renamed : f))));
+        syncFilesState(
+          sortFiles(getCurrentFilesList().map((f) => (f.id === renamed.id ? renamed : f)))
+        );
         setModal(null);
         setSaveStatus('saved');
       } catch {
         setFormError('Could not rename this file.');
       }
     },
-    [flushPendingSaves, modal, pathInput]
+    [flushPendingSaves, getCurrentFilesList, modal, pathInput, syncFilesState]
   );
 
   const handleConfirmDelete = useCallback(async () => {
@@ -525,8 +554,8 @@ export default function App() {
 
     try {
       await deleteFileById(target.id);
-      const remaining = filesRef.current.filter((f) => f.id !== target.id);
-      setFiles(remaining);
+      const remaining = getCurrentFilesList().filter((f) => f.id !== target.id);
+      syncFilesState(remaining);
       if (activeFileId === target.id) {
         persistActiveFileId(remaining[0]?.id ?? null);
       }
@@ -536,7 +565,7 @@ export default function App() {
     } catch {
       showNotice('error', 'Could not delete the file.');
     }
-  }, [activeFileId, flushPendingSaves, modal, persistActiveFileId, showNotice]);
+  }, [activeFileId, flushPendingSaves, getCurrentFilesList, modal, persistActiveFileId, showNotice, syncFilesState]);
 
   const handleRequestImportZip = useCallback(() => {
     if (fileInputRef.current) {
@@ -576,7 +605,7 @@ export default function App() {
       await flushPendingSaves();
 
       try {
-        const current = filesRef.current;
+        const current = getCurrentFilesList();
         const byLowerPath = new Map(current.map((f) => [f.path.toLowerCase(), f]));
         const nextMap = new Map(current.map((f) => [f.id, f]));
         const toSave: ProjectFile[] = [];
@@ -610,7 +639,7 @@ export default function App() {
 
         await putFilesBulk(toSave);
         const sorted = sortFiles(Array.from(nextMap.values()));
-        setFiles(sorted);
+        syncFilesState(sorted);
         if (!activeFileId && sorted.length > 0) {
           persistActiveFileId(sorted[0].id);
         }
@@ -631,7 +660,7 @@ export default function App() {
         setIsZipBusy(false);
       }
     },
-    [activeFileId, flushPendingSaves, modal, persistActiveFileId, showNotice]
+    [activeFileId, flushPendingSaves, getCurrentFilesList, modal, persistActiveFileId, showNotice, syncFilesState]
   );
 
   const handleImportReplaceAll = useCallback(async () => {
@@ -646,7 +675,7 @@ export default function App() {
         modal.parsed.files.map((item) => makeFile(item.path, item.content))
       );
       await replaceAllFiles(fresh);
-      setFiles(fresh);
+      syncFilesState(fresh);
       persistActiveFileId(fresh[0]?.id ?? null);
       setModal(null);
       setSaveStatus('saved');
@@ -661,7 +690,7 @@ export default function App() {
     } finally {
       setIsZipBusy(false);
     }
-  }, [flushPendingSaves, modal, persistActiveFileId, showNotice]);
+  }, [flushPendingSaves, modal, persistActiveFileId, showNotice, syncFilesState]);
 
   const handleExportZip = useCallback(async () => {
     if (filesRef.current.length === 0) return;
@@ -669,14 +698,14 @@ export default function App() {
     setIsZipBusy(true);
     try {
       await flushPendingSaves();
-      await exportProjectAsZip(filesRef.current, 'pocket-ide-project.zip');
+      await exportProjectAsZip(getCurrentFilesList(), 'pocket-ide-project.zip');
       showNotice('info', 'Exported pocket-ide-project.zip.');
     } catch {
       showNotice('error', 'Could not create the ZIP file.');
     } finally {
       setIsZipBusy(false);
     }
-  }, [flushPendingSaves, showNotice]);
+  }, [flushPendingSaves, getCurrentFilesList, showNotice]);
 
   const importConflictCount = useMemo(() => {
     if (modal?.type !== 'import') return 0;
@@ -719,7 +748,7 @@ export default function App() {
           files={files}
           activeFileId={activeFileId}
           isOpen={drawerOpen}
-          onClose={() => setDrawerOpen(false)}
+          onClose={handleCloseDrawer}
           onOpenFile={handleOpenFile}
           onRequestCreate={openCreateModal}
           onRequestRename={openRenameModal}
@@ -825,7 +854,7 @@ export default function App() {
             {activeFile ? (
               <CodeEditor
                 fileId={activeFile.id}
-                content={activeFile.content}
+                content={activeFileContent}
                 language={activeLanguage}
                 theme={theme}
                 onChange={handleEditorChange}
@@ -1084,7 +1113,7 @@ export default function App() {
         <GitHubImportModal
           token={githubConnection.token}
           lastRepo={githubRepo}
-          existingPaths={files.map((f) => f.path)}
+          existingPaths={existingFilePaths}
           hasLocalFiles={files.length > 0}
           onClose={() => setModal(null)}
           onMerge={handleGitHubImportMerge}
