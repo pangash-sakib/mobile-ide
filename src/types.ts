@@ -1,0 +1,17 @@
+export interface ProjectFile {
+  id: string;
+  path: string;
+  content: string;
+  updatedAt: number;
+}
+
+export type LanguageId = 'java' | 'kotlin' | 'xml' | 'css' | 'text';
+
+export type ThemeMode = 'dark' | 'light';
+
+export type SaveStatus = 'saved' | 'saving' | 'error';
+
+export interface ParsedZipResult {
+  files: Array<{ path: string; content: string }>;
+  skipped: string[];
+}

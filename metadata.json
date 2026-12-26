@@ -1,0 +1,6 @@
+{
+  "name": "Pocket IDE",
+  "description": "Mobile-first browser code editor for Java, Kotlin, XML, and CSS with IndexedDB auto-save and ZIP import/export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
