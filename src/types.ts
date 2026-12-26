@@ -15,3 +15,9 @@ export interface ParsedZipResult {
   files: Array<{ path: string; content: string }>;
   skipped: string[];
 }
+
+export interface GitHubConnection {
+  token: string;
+  username: string;
+  connectedAt: number;
+}

@@ -11,6 +11,7 @@ export const META_KEYS = {
   INITIALIZED: 'initialized',
   ACTIVE_FILE_ID: 'activeFileId',
   THEME: 'theme',
+  GITHUB_CONNECTION: 'githubConnection',
 } as const;
 
 let dbPromise: Promise<IDBDatabase> | null = null;
@@ -217,6 +218,13 @@ export async function setMeta<T>(key: string, value: T): Promise<void> {
   const db = await openDatabase();
   const tx = db.transaction(META_STORE, 'readwrite');
   tx.objectStore(META_STORE).put({ key, value });
+  await waitForTransaction(tx);
+}
+
+export async function deleteMeta(key: string): Promise<void> {
+  const db = await openDatabase();
+  const tx = db.transaction(META_STORE, 'readwrite');
+  tx.objectStore(META_STORE).delete(key);
   await waitForTransaction(tx);
 }
 

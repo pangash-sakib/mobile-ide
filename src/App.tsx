@@ -4,6 +4,7 @@ import {
   FilePlus,
   FolderOpen,
   Moon,
+  Settings,
   Sun,
   Upload,
   X,
@@ -13,6 +14,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CodeEditor } from './components/CodeEditor.tsx';
 import { FileDrawer } from './components/FileDrawer.tsx';
 import { Modal } from './components/Modal.tsx';
+import { SettingsModal } from './components/SettingsModal.tsx';
 import {
   detectLanguage,
   getLanguageLabel,
@@ -21,6 +23,7 @@ import {
 } from './lib/language.ts';
 import {
   deleteFileById,
+  deleteMeta,
   getMeta,
   loadInitialFiles,
   makeFile,
@@ -31,13 +34,20 @@ import {
   setMeta,
 } from './lib/storage.ts';
 import { exportProjectAsZip, parseZipFile } from './lib/zip.ts';
-import type { ParsedZipResult, ProjectFile, SaveStatus, ThemeMode } from './types.ts';
+import type {
+  GitHubConnection,
+  ParsedZipResult,
+  ProjectFile,
+  SaveStatus,
+  ThemeMode,
+} from './types.ts';
 
 type ActiveModal =
   | { type: 'create' }
   | { type: 'rename'; file: ProjectFile }
   | { type: 'delete'; file: ProjectFile }
   | { type: 'import'; zipName: string; parsed: ParsedZipResult }
+  | { type: 'settings' }
   | null;
 
 interface Notice {
@@ -60,6 +70,7 @@ export default function App() {
   const [pathInput, setPathInput] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
+  const [githubConnection, setGithubConnection] = useState<GitHubConnection | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const pathInputRef = useRef<HTMLInputElement | null>(null);
@@ -111,10 +122,11 @@ export default function App() {
 
     async function init() {
       try {
-        const [loadedFiles, savedActiveId, savedTheme] = await Promise.all([
+        const [loadedFiles, savedActiveId, savedTheme, savedGitHub] = await Promise.all([
           loadInitialFiles(),
           getMeta<string>(META_KEYS.ACTIVE_FILE_ID),
           getMeta<ThemeMode>(META_KEYS.THEME),
+          getMeta<GitHubConnection>(META_KEYS.GITHUB_CONNECTION),
         ]);
 
         if (cancelled) return;
@@ -122,6 +134,13 @@ export default function App() {
         setFiles(loadedFiles);
         if (savedTheme === 'light' || savedTheme === 'dark') {
           setTheme(savedTheme);
+        }
+        if (
+          savedGitHub &&
+          typeof savedGitHub.token === 'string' &&
+          typeof savedGitHub.username === 'string'
+        ) {
+          setGithubConnection(savedGitHub);
         }
 
         const matchedActive = loadedFiles.find((f) => f.id === savedActiveId);
@@ -213,6 +232,21 @@ export default function App() {
       return next;
     });
   }, []);
+
+  const handleGitHubConnect = useCallback(
+    async (connection: GitHubConnection) => {
+      await setMeta(META_KEYS.GITHUB_CONNECTION, connection);
+      setGithubConnection(connection);
+      showNotice('info', `Connected to GitHub as @${connection.username}.`);
+    },
+    [showNotice]
+  );
+
+  const handleGitHubDisconnect = useCallback(async () => {
+    await deleteMeta(META_KEYS.GITHUB_CONNECTION);
+    setGithubConnection(null);
+    showNotice('info', 'Disconnected from GitHub.');
+  }, [showNotice]);
 
   const handleOpenFile = useCallback(
     (id: string) => {
@@ -581,15 +615,27 @@ export default function App() {
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={handleToggleTheme}
-              className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg text-slate-700 transition-colors hover:bg-slate-100 dark:text-[#e6edf3] dark:hover:bg-[#1c2128]"
-              aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-              title={theme === 'dark' ? 'Light mode' : 'Dark mode'}
-            >
-              {theme === 'dark' ? <Sun className="h-5 w-5" /> : <Moon className="h-5 w-5" />}
-            </button>
+            <div className="flex shrink-0 items-center">
+              <button
+                type="button"
+                onClick={() => setModal({ type: 'settings' })}
+                className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg text-slate-700 transition-colors hover:bg-slate-100 dark:text-[#e6edf3] dark:hover:bg-[#1c2128]"
+                aria-label="GitHub settings"
+                title={githubConnection ? `GitHub (@${githubConnection.username})` : 'GitHub settings'}
+              >
+                <Settings className="h-5 w-5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={handleToggleTheme}
+                className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg text-slate-700 transition-colors hover:bg-slate-100 dark:text-[#e6edf3] dark:hover:bg-[#1c2128]"
+                aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+                title={theme === 'dark' ? 'Light mode' : 'Dark mode'}
+              >
+                {theme === 'dark' ? <Sun className="h-5 w-5" /> : <Moon className="h-5 w-5" />}
+              </button>
+            </div>
             </div>
           </header>
 
@@ -860,6 +906,16 @@ export default function App() {
             </div>
           </div>
         </Modal>
+      )}
+
+      {/* GitHub settings modal (Task 2 Part A) */}
+      {modal?.type === 'settings' && (
+        <SettingsModal
+          connection={githubConnection}
+          onClose={() => setModal(null)}
+          onConnect={handleGitHubConnect}
+          onDisconnect={handleGitHubDisconnect}
+        />
       )}
     </div>
   );
