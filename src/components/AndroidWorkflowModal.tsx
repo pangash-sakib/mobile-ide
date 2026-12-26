@@ -550,7 +550,9 @@ export function AndroidWorkflowModal({
                     </div>
                     <p>{buildState.message}</p>
                     {buildState.error && (
-                      <p className="font-medium">{buildState.error}</p>
+                      <p className="whitespace-pre-wrap break-words font-medium">
+                        {buildState.error}
+                      </p>
                     )}
 
                     {buildState.phase === 'failed' && buildState.loadingFailureDetails && (

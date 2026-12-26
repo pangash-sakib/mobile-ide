@@ -1424,37 +1424,138 @@ interface RawWorkflowRun {
   updated_at?: unknown;
 }
 
+function redactToken(text: string, token: string): string {
+  if (!token) return text;
+  return text.split(token).join('[redacted]');
+}
+
+function formatDispatchError(
+  details: {
+    status: string;
+    message: string;
+    acceptedPermissions: string;
+    owner: string;
+    repo: string;
+    branch: string;
+    workflowFile: string;
+  },
+  token: string
+): string {
+  const lines = [
+    `HTTP status: ${details.status}`,
+    `GitHub message: ${details.message}`,
+    `X-Accepted-GitHub-Permissions: ${details.acceptedPermissions}`,
+    `Repo: ${details.owner}/${details.repo}`,
+    `Branch: ${details.branch}`,
+    `Workflow file: ${details.workflowFile}`,
+  ];
+  return redactToken(lines.join('\n'), token);
+}
+
 export async function triggerWorkflowDispatch(
   rawToken: string,
   linkedRepo: GitHubLinkedRepo,
   workflowPath: string
 ): Promise<void> {
+  const token = rawToken.trim();
   const { owner, repo, branch } = linkedRepo;
+  const workflowFileName = getWorkflowFileName(workflowPath);
+  const workflowLabel =
+    workflowPath === workflowFileName
+      ? workflowFileName
+      : `${workflowFileName} (${workflowPath})`;
+
+  if (!token) {
+    throw new Error(
+      formatDispatchError(
+        {
+          status: 'none (token missing)',
+          message: 'GitHub token is missing. Connect in Settings first.',
+          acceptedPermissions: '(not available)',
+          owner,
+          repo,
+          branch,
+          workflowFile: workflowLabel,
+        },
+        ''
+      )
+    );
+  }
+
   const safeOwner = encodeURIComponent(owner);
   const safeRepo = encodeURIComponent(repo);
-  const workflowFile = encodeURIComponent(getWorkflowFileName(workflowPath));
+  const workflowFile = encodeURIComponent(workflowFileName);
 
+  let response: Response;
   try {
-    await githubRequestJson<void>(
-      rawToken,
-      'POST',
-      `/repos/${safeOwner}/${safeRepo}/actions/workflows/${workflowFile}/dispatches`,
-      { ref: branch }
+    response = await fetch(
+      `${GITHUB_API_BASE}/repos/${safeOwner}/${safeRepo}/actions/workflows/${workflowFile}/dispatches`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/vnd.github+json',
+          'X-GitHub-Api-Version': GITHUB_API_VERSION,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ ref: branch }),
+      }
     );
-  } catch (err) {
-    if (err instanceof GitHubApiError) {
-      if (err.status === 403 && err.rateLimitWaitMs === null) {
-        throw new Error(
-          'GitHub denied starting this workflow. On your fine-grained token, enable "Actions: Read and write", then try again.'
-        );
+  } catch {
+    throw new Error(
+      formatDispatchError(
+        {
+          status: 'none (network error)',
+          message: 'Could not reach GitHub. Check your internet connection.',
+          acceptedPermissions: '(not readable)',
+          owner,
+          repo,
+          branch,
+          workflowFile: workflowLabel,
+        },
+        token
+      )
+    );
+  }
+
+  if (!response.ok) {
+    let exactMessage = '(no message in response)';
+    try {
+      const text = await response.text();
+      if (text.trim()) {
+        try {
+          const parsed = JSON.parse(text) as { message?: unknown };
+          if (typeof parsed.message === 'string' && parsed.message.length > 0) {
+            exactMessage = parsed.message;
+          }
+        } catch {
+          exactMessage = '(response was not JSON)';
+        }
       }
-      if (err.status === 422) {
-        throw new Error(
-          `GitHub could not start this workflow on branch "${branch}". Check that the workflow has a "workflow_dispatch:" trigger on that branch.`
-        );
-      }
+    } catch {
+      exactMessage = '(could not read response body)';
     }
-    throw err instanceof Error ? err : new Error('Could not start the workflow.');
+
+    const headerValue = response.headers.get('X-Accepted-GitHub-Permissions');
+    const acceptedPermissions =
+      headerValue !== null && headerValue.trim().length > 0
+        ? headerValue
+        : '(not readable)';
+
+    throw new Error(
+      formatDispatchError(
+        {
+          status: String(response.status),
+          message: exactMessage,
+          acceptedPermissions,
+          owner,
+          repo,
+          branch,
+          workflowFile: workflowLabel,
+        },
+        token
+      )
+    );
   }
 }
 
