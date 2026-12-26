@@ -12,6 +12,7 @@ import type {
   GitHubRepo,
   GradleWrapperStatus,
   ProjectFile,
+  SkippedFileEntry,
   WorkflowCommitResult,
   WorkflowFailureDetails,
   WorkflowRunInfo,
@@ -560,7 +561,13 @@ export async function fetchRepositoryTextFiles(
     : [];
   const truncated = treeResponse.truncated === true;
 
-  const skipped: string[] = [];
+  const makeSkipped = (rawPath: string, reason: string): SkippedFileEntry => {
+    const parts = rawPath.split('/');
+    const name = parts[parts.length - 1] || rawPath;
+    return { name, path: rawPath, reason };
+  };
+
+  const skipped: SkippedFileEntry[] = [];
   const candidates: Array<{ path: string; sha: string }> = [];
   const seenLower = new Set<string>();
 
@@ -570,23 +577,24 @@ export async function fetchRepositoryTextFiles(
 
     const cleanPath = normalizePath(entry.path);
     if (!isSafeRelativePath(cleanPath)) {
-      skipped.push(entry.path);
+      skipped.push(makeSkipped(entry.path, 'Invalid or unsafe path'));
       continue;
     }
 
     if (hasBinaryExtension(cleanPath)) {
-      skipped.push(cleanPath);
+      skipped.push(makeSkipped(cleanPath, 'Binary file (unsupported extension)'));
       continue;
     }
 
     if (typeof entry.size === 'number' && entry.size > MAX_FILE_BYTES) {
-      skipped.push(cleanPath);
+      const sizeMb = (entry.size / 1_000_000).toFixed(2);
+      skipped.push(makeSkipped(cleanPath, `Over 1 MB (${sizeMb} MB)`));
       continue;
     }
 
     const lower = cleanPath.toLowerCase();
     if (seenLower.has(lower)) {
-      skipped.push(cleanPath);
+      skipped.push(makeSkipped(cleanPath, 'Duplicate path (case-insensitive)'));
       continue;
     }
     seenLower.add(lower);
@@ -612,7 +620,10 @@ export async function fetchRepositoryTextFiles(
 
     const batch = candidates.slice(i, i + BLOB_FETCH_CONCURRENCY);
     const results = await Promise.all(
-      batch.map(async (item) => {
+      batch.map(async (item): Promise<{
+        skipped: SkippedFileEntry | null;
+        file: { path: string; content: string } | null;
+      }> => {
         const blob = await getWithRetries<{ content?: unknown; encoding?: unknown }>(
           `/repos/${safeOwner}/${safeRepo}/git/blobs/${encodeURIComponent(item.sha)}`,
           item.path,
@@ -621,12 +632,18 @@ export async function fetchRepositoryTextFiles(
         );
 
         if (blob.encoding !== 'base64' || typeof blob.content !== 'string') {
-          return { skipped: item.path as string | null, file: null };
+          return {
+            skipped: makeSkipped(item.path, 'Download failed (unexpected encoding)'),
+            file: null,
+          };
         }
 
         const bytes = decodeBase64ToBytes(blob.content);
         if (isLikelyBinary(bytes)) {
-          return { skipped: item.path, file: null };
+          return {
+            skipped: makeSkipped(item.path, 'Binary file (detected binary content)'),
+            file: null,
+          };
         }
 
         return {

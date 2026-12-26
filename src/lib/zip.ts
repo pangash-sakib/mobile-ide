@@ -1,6 +1,12 @@
 import JSZip from 'jszip';
-import type { ParsedZipResult, ProjectFile } from '../types.ts';
+import type { ParsedZipResult, ProjectFile, SkippedFileEntry } from '../types.ts';
 import { normalizePath } from './language.ts';
+
+function makeSkippedEntry(rawPath: string, reason: string): SkippedFileEntry {
+  const parts = rawPath.split('/');
+  const name = parts[parts.length - 1] || rawPath;
+  return { name, path: rawPath, reason };
+}
 
 function isLikelyBinary(bytes: Uint8Array): boolean {
   const sampleSize = Math.min(bytes.length, 4096);
@@ -82,7 +88,7 @@ export async function parseZipFile(file: File): Promise<ParsedZipResult> {
   const zip = await JSZip.loadAsync(buffer);
 
   const collected: Array<{ path: string; content: string }> = [];
-  const skipped: string[] = [];
+  const skipped: SkippedFileEntry[] = [];
 
   const decoder = new TextDecoder('utf-8', { fatal: false });
   const entries = Object.values(zip.files);
@@ -94,13 +100,13 @@ export async function parseZipFile(file: File): Promise<ParsedZipResult> {
     if (shouldIgnoreEntry(cleanPath)) continue;
 
     if (!isSafeRelativePath(cleanPath)) {
-      skipped.push(entry.name);
+      skipped.push(makeSkippedEntry(entry.name, 'Invalid or unsafe path'));
       continue;
     }
 
     const bytes = await entry.async('uint8array');
     if (isLikelyBinary(bytes)) {
-      skipped.push(cleanPath);
+      skipped.push(makeSkippedEntry(cleanPath, 'Binary file'));
       continue;
     }
 
@@ -117,7 +123,7 @@ export async function parseZipFile(file: File): Promise<ParsedZipResult> {
   for (const item of normalizedEntries) {
     const key = item.path.toLowerCase();
     if (seen.has(key)) {
-      skipped.push(item.path);
+      skipped.push(makeSkippedEntry(item.path, 'Duplicate path (case-insensitive)'));
       continue;
     }
     seen.add(key);

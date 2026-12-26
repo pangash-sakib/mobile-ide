@@ -1,7 +1,12 @@
 import {
+  AlertCircle,
+  ChevronDown,
+  ChevronRight,
   Download,
   FilePlus,
+  Folder,
   FolderGit2,
+  FolderOpen,
   GitCommitHorizontal,
   Package,
   Pencil,
@@ -9,7 +14,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { detectLanguage, getLanguageShortTag } from '../lib/language.ts';
 import type { ProjectFile } from '../types.ts';
 
@@ -27,25 +32,174 @@ interface FileDrawerProps {
   onRequestImportGitHub: () => void;
   onRequestPushGitHub: () => void;
   onRequestAndroidWorkflow: () => void;
+  skippedCount: number;
+  onRequestViewSkipped: () => void;
   isGitHubConnected: boolean;
   isBusy: boolean;
 }
+
+interface FolderNode {
+  name: string;
+  path: string;
+  folders: Map<string, FolderNode>;
+  sortedFolders: FolderNode[];
+  files: ProjectFile[];
+  fileCount: number;
+}
+
+type TreeRow =
+  | {
+      kind: 'folder';
+      key: string;
+      depth: number;
+      folder: FolderNode;
+      isExpanded: boolean;
+    }
+  | {
+      kind: 'file';
+      key: string;
+      depth: number;
+      name: string;
+      file: ProjectFile;
+    };
 
 const ROW_HEIGHT = 48;
 const ROW_GAP = 2;
 const ROW_STRIDE = ROW_HEIGHT + ROW_GAP;
 const OVERSCAN = 8;
 const FALLBACK_VIEWPORT_HEIGHT = 560;
+const MAX_INDENT_DEPTH = 6;
+const INDENT_STEP_PX = 14;
 
-function VirtualFileList({
-  files,
+function compareNames(a: string, b: string): number {
+  return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+}
+
+function getBaseName(path: string): string {
+  const idx = path.lastIndexOf('/');
+  return idx === -1 ? path : path.slice(idx + 1);
+}
+
+function getAncestorFolders(path: string): string[] {
+  const parts = path.split('/');
+  if (parts.length <= 1) return [];
+  const ancestors: string[] = [];
+  let current = '';
+  for (let i = 0; i < parts.length - 1; i++) {
+    current = current ? `${current}/${parts[i]}` : parts[i];
+    ancestors.push(current);
+  }
+  return ancestors;
+}
+
+function finalizeFolderNode(node: FolderNode, allFolderPaths: string[]): number {
+  const sortedFolders = Array.from(node.folders.values()).sort((a, b) =>
+    compareNames(a.name, b.name)
+  );
+  node.sortedFolders = sortedFolders;
+
+  let count = node.files.length;
+  for (const child of sortedFolders) {
+    allFolderPaths.push(child.path);
+    count += finalizeFolderNode(child, allFolderPaths);
+  }
+  node.fileCount = count;
+
+  node.files.sort((a, b) => compareNames(getBaseName(a.path), getBaseName(b.path)));
+  return count;
+}
+
+function buildFolderTree(files: ProjectFile[]): {
+  root: FolderNode;
+  allFolderPaths: string[];
+} {
+  const root: FolderNode = {
+    name: '',
+    path: '',
+    folders: new Map(),
+    sortedFolders: [],
+    files: [],
+    fileCount: 0,
+  };
+
+  for (const file of files) {
+    const parts = file.path.split('/');
+    let current = root;
+    let currentPath = '';
+
+    for (let i = 0; i < parts.length - 1; i++) {
+      const seg = parts[i];
+      currentPath = currentPath ? `${currentPath}/${seg}` : seg;
+      let next = current.folders.get(seg);
+      if (!next) {
+        next = {
+          name: seg,
+          path: currentPath,
+          folders: new Map(),
+          sortedFolders: [],
+          files: [],
+          fileCount: 0,
+        };
+        current.folders.set(seg, next);
+      }
+      current = next;
+    }
+
+    current.files.push(file);
+  }
+
+  const allFolderPaths: string[] = [];
+  finalizeFolderNode(root, allFolderPaths);
+  return { root, allFolderPaths };
+}
+
+function flattenVisibleTree(
+  root: FolderNode,
+  expandedFolders: Set<string>
+): TreeRow[] {
+  const rows: TreeRow[] = [];
+
+  const visit = (node: FolderNode, depth: number) => {
+    for (const folder of node.sortedFolders) {
+      const isExpanded = expandedFolders.has(folder.path);
+      rows.push({
+        kind: 'folder',
+        key: `dir:${folder.path}`,
+        depth,
+        folder,
+        isExpanded,
+      });
+      if (isExpanded) {
+        visit(folder, depth + 1);
+      }
+    }
+
+    for (const file of node.files) {
+      rows.push({
+        kind: 'file',
+        key: `file:${file.id}`,
+        depth,
+        name: getBaseName(file.path),
+        file,
+      });
+    }
+  };
+
+  visit(root, 0);
+  return rows;
+}
+
+function VirtualFileTree({
+  rows,
   activeFileId,
+  onToggleFolder,
   onOpenFile,
   onRequestRename,
   onRequestDelete,
 }: {
-  files: ProjectFile[];
+  rows: TreeRow[];
   activeFileId: string | null;
+  onToggleFolder: (folderPath: string) => void;
   onOpenFile: (id: string) => void;
   onRequestRename: (file: ProjectFile) => void;
   onRequestDelete: (file: ProjectFile) => void;
@@ -92,7 +246,7 @@ function VirtualFileList({
     });
   }, []);
 
-  const totalCount = files.length;
+  const totalCount = rows.length;
   const totalHeight = totalCount * ROW_STRIDE;
   const maxScrollTop = Math.max(0, totalHeight - viewportHeight);
   const clampedScrollTop = Math.min(scrollTop, maxScrollTop);
@@ -118,12 +272,51 @@ function VirtualFileList({
             role="list"
             style={{ transform: `translateY(${offsetY}px)` }}
           >
-            {files.slice(startIndex, endIndex).map((file) => {
+            {rows.slice(startIndex, endIndex).map((row) => {
+              const indentPx = Math.min(row.depth, MAX_INDENT_DEPTH) * INDENT_STEP_PX;
+
+              if (row.kind === 'folder') {
+                return (
+                  <li
+                    key={row.key}
+                    style={{ height: `${ROW_HEIGHT}px`, marginBottom: `${ROW_GAP}px` }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onToggleFolder(row.folder.path)}
+                      aria-expanded={row.isExpanded}
+                      title={row.folder.path}
+                      style={{ paddingLeft: `${8 + indentPx}px` }}
+                      className="flex h-full w-full items-center gap-2 rounded-lg pr-3 text-left text-slate-700 transition-colors hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-blue-500 dark:text-[#c9d1d9] dark:hover:bg-[#1c2128]"
+                    >
+                      {row.isExpanded ? (
+                        <ChevronDown className="h-4 w-4 shrink-0 text-slate-400 dark:text-[#6b7684]" />
+                      ) : (
+                        <ChevronRight className="h-4 w-4 shrink-0 text-slate-400 dark:text-[#6b7684]" />
+                      )}
+                      {row.isExpanded ? (
+                        <FolderOpen className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
+                      ) : (
+                        <Folder className="h-4 w-4 shrink-0 text-slate-500 dark:text-[#8b949e]" />
+                      )}
+                      <span className="font-code min-w-0 flex-1 truncate text-[13px] font-semibold">
+                        {row.folder.name}
+                      </span>
+                      <span className="shrink-0 text-[11px] text-slate-400 tabular-nums dark:text-[#6b7684]">
+                        {row.folder.fileCount}
+                      </span>
+                    </button>
+                  </li>
+                );
+              }
+
+              const { file, name } = row;
               const isActive = file.id === activeFileId;
               const langTag = getLanguageShortTag(detectLanguage(file.path));
+
               return (
                 <li
-                  key={file.id}
+                  key={row.key}
                   style={{ height: `${ROW_HEIGHT}px`, marginBottom: `${ROW_GAP}px` }}
                   className={`flex items-center rounded-lg transition-colors ${
                     isActive
@@ -134,11 +327,12 @@ function VirtualFileList({
                   <button
                     type="button"
                     onClick={() => onOpenFile(file.id)}
-                    className="flex h-full min-w-0 flex-1 items-center gap-2.5 pl-3 pr-1 text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-blue-500 rounded-l-lg"
+                    style={{ paddingLeft: `${12 + indentPx}px` }}
+                    className="flex h-full min-w-0 flex-1 items-center gap-2 pr-1 text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-blue-500 rounded-l-lg"
                     title={file.path}
                   >
                     <span
-                      className={`font-code w-9 shrink-0 text-[11px] font-medium tracking-tight ${
+                      className={`font-code w-8 shrink-0 text-[10px] font-medium tracking-tight ${
                         isActive
                           ? 'text-blue-600 dark:text-blue-400'
                           : 'text-slate-400 dark:text-[#6b7684]'
@@ -147,7 +341,7 @@ function VirtualFileList({
                       {langTag}
                     </span>
                     <span className="font-code min-w-0 flex-1 truncate text-[13px] font-medium">
-                      {file.path}
+                      {name}
                     </span>
                   </button>
 
@@ -195,9 +389,71 @@ export const FileDrawer = memo(function FileDrawer({
   onRequestImportGitHub,
   onRequestPushGitHub,
   onRequestAndroidWorkflow,
+  skippedCount,
+  onRequestViewSkipped,
   isGitHubConnected,
   isBusy,
 }: FileDrawerProps) {
+  const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set());
+  const prevActiveIdRef = useRef<string | null>(null);
+
+  const tree = useMemo(() => buildFolderTree(files), [files]);
+
+  // Expand parent folders once when switching to a file inside a folder.
+  useEffect(() => {
+    if (!activeFileId || prevActiveIdRef.current === activeFileId) return;
+    prevActiveIdRef.current = activeFileId;
+
+    const active = files.find((f) => f.id === activeFileId);
+    if (!active) return;
+
+    const ancestors = getAncestorFolders(active.path);
+    if (ancestors.length === 0) return;
+
+    setExpandedFolders((prev) => {
+      let changed = false;
+      for (const dir of ancestors) {
+        if (!prev.has(dir)) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return prev;
+      const next = new Set(prev);
+      for (const dir of ancestors) {
+        next.add(dir);
+      }
+      return next;
+    });
+  }, [activeFileId, files]);
+
+  const rows = useMemo(
+    () => flattenVisibleTree(tree.root, expandedFolders),
+    [tree.root, expandedFolders]
+  );
+
+  const handleToggleFolder = useCallback((folderPath: string) => {
+    setExpandedFolders((prev) => {
+      const next = new Set(prev);
+      if (next.has(folderPath)) {
+        next.delete(folderPath);
+      } else {
+        next.add(folderPath);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleCollapseAll = useCallback(() => {
+    setExpandedFolders(new Set());
+  }, []);
+
+  const handleExpandAll = useCallback(() => {
+    setExpandedFolders(new Set(tree.allFolderPaths));
+  }, [tree.allFolderPaths]);
+
+  const hasFolders = tree.allFolderPaths.length > 0;
+  const anyExpanded = expandedFolders.size > 0;
   const fileCountLabel = files.length === 1 ? '1 file' : `${files.length} files`;
 
   const renderPanelContent = () => (
@@ -212,14 +468,25 @@ export const FileDrawer = memo(function FileDrawer({
           </span>
         </div>
 
-        <button
-          type="button"
-          onClick={onClose}
-          className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-[#8b949e] dark:hover:bg-[#1c2128] dark:hover:text-[#e6edf3] lg:hidden"
-          aria-label="Close file list"
-        >
-          <X className="h-5 w-5" />
-        </button>
+        <div className="flex items-center gap-1">
+          {hasFolders && (
+            <button
+              type="button"
+              onClick={anyExpanded ? handleCollapseAll : handleExpandAll}
+              className="inline-flex min-h-[36px] items-center justify-center rounded-md px-2 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-[#8b949e] dark:hover:bg-[#1c2128] dark:hover:text-[#e6edf3] whitespace-nowrap"
+            >
+              {anyExpanded ? 'Collapse' : 'Expand'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-[#8b949e] dark:hover:bg-[#1c2128] dark:hover:text-[#e6edf3] lg:hidden"
+            aria-label="Close file list"
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
       </div>
 
       <div className="shrink-0 p-3 pb-2">
@@ -233,15 +500,27 @@ export const FileDrawer = memo(function FileDrawer({
         </button>
       </div>
 
-      <VirtualFileList
-        files={files}
+      <VirtualFileTree
+        rows={rows}
         activeFileId={activeFileId}
+        onToggleFolder={handleToggleFolder}
         onOpenFile={onOpenFile}
         onRequestRename={onRequestRename}
         onRequestDelete={onRequestDelete}
       />
 
       <div className="shrink-0 space-y-2 border-t border-slate-200 p-3 pb-safe dark:border-[#2b323b]">
+        {skippedCount > 0 && (
+          <button
+            type="button"
+            onClick={onRequestViewSkipped}
+            className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900 transition-colors hover:bg-amber-100 dark:border-amber-900/70 dark:bg-amber-950/40 dark:text-amber-200 dark:hover:bg-amber-950/70 whitespace-nowrap"
+          >
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            Skipped files ({skippedCount})
+          </button>
+        )}
+
         {isGitHubConnected ? (
           <div className="space-y-2">
             <div className="grid grid-cols-2 gap-2">

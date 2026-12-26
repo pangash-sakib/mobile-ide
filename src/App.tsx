@@ -18,6 +18,7 @@ import { GitHubImportModal } from './components/GitHubImportModal.tsx';
 import { GitHubPushModal } from './components/GitHubPushModal.tsx';
 import { Modal } from './components/Modal.tsx';
 import { SettingsModal } from './components/SettingsModal.tsx';
+import { SkippedFilesModal } from './components/SkippedFilesModal.tsx';
 import {
   detectLanguage,
   getLanguageLabel,
@@ -43,6 +44,7 @@ import type {
   GitHubImportResult,
   GitHubLinkedRepo,
   GitHubPushResult,
+  ImportSkippedReport,
   ParsedZipResult,
   ProjectFile,
   SaveStatus,
@@ -59,11 +61,13 @@ type ActiveModal =
   | { type: 'github-import' }
   | { type: 'github-push' }
   | { type: 'android-workflow' }
+  | { type: 'skipped-files' }
   | null;
 
 interface Notice {
   kind: 'info' | 'error';
   message: string;
+  showSkippedAction?: boolean;
 }
 
 const AUTOSAVE_DELAY_MS = 400;
@@ -83,6 +87,8 @@ export default function App() {
   const [notice, setNotice] = useState<Notice | null>(null);
   const [githubConnection, setGithubConnection] = useState<GitHubConnection | null>(null);
   const [githubRepo, setGithubRepo] = useState<GitHubLinkedRepo | null>(null);
+  const [lastSkippedReport, setLastSkippedReport] = useState<ImportSkippedReport | null>(null);
+  const [showZipSkipped, setShowZipSkipped] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const pathInputRef = useRef<HTMLInputElement | null>(null);
@@ -106,15 +112,18 @@ export default function App() {
     return filesRef.current.map((file) => filesByIdRef.current.get(file.id) ?? file);
   }, []);
 
-  const showNotice = useCallback((kind: 'info' | 'error', message: string) => {
-    setNotice({ kind, message });
-    if (noticeTimerRef.current !== null) {
-      window.clearTimeout(noticeTimerRef.current);
-    }
-    noticeTimerRef.current = window.setTimeout(() => {
-      setNotice(null);
-    }, 4500);
-  }, []);
+  const showNotice = useCallback(
+    (kind: 'info' | 'error', message: string, options?: { showSkippedAction?: boolean }) => {
+      setNotice({ kind, message, showSkippedAction: options?.showSkippedAction });
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
+      noticeTimerRef.current = window.setTimeout(() => {
+        setNotice(null);
+      }, 4500);
+    },
+    []
+  );
 
   const flushPendingSaves = useCallback(async () => {
     if (saveTimerRef.current !== null) {
@@ -326,6 +335,11 @@ export default function App() {
     setModal({ type: 'android-workflow' });
   }, [githubConnection]);
 
+  const handleRequestViewSkipped = useCallback(() => {
+    setDrawerOpen(false);
+    setModal({ type: 'skipped-files' });
+  }, []);
+
   const getLatestFiles = useCallback(async () => {
     await flushPendingSaves();
     return getCurrentFilesList();
@@ -432,15 +446,30 @@ export default function App() {
       setModal(null);
       setSaveStatus('saved');
 
+      const hasSkipped = result.skipped.length > 0;
+      setLastSkippedReport(
+        hasSkipped
+          ? {
+              source: `GitHub: ${result.repo.owner}/${result.repo.repo} (${result.repo.branch})`,
+              importedAt: Date.now(),
+              entries: result.skipped,
+            }
+          : null
+      );
+
       const parts: string[] = [];
       if (addedCount > 0) parts.push(`added ${addedCount}`);
       if (updatedCount > 0) parts.push(`updated ${updatedCount}`);
       if (skippedConflicts > 0) parts.push(`kept ${skippedConflicts} existing`);
+      if (hasSkipped) {
+        parts.push(`${result.skipped.length} skipped`);
+      }
       showNotice(
         'info',
         parts.length > 0
           ? `Imported from ${result.repo.owner}/${result.repo.repo}: ${parts.join(', ')}.`
-          : 'No new files were imported from GitHub.'
+          : 'No new files were imported from GitHub.',
+        { showSkippedAction: hasSkipped }
       );
     },
     [activeFileId, flushPendingSaves, getCurrentFilesList, persistActiveFileId, showNotice, syncFilesState]
@@ -463,9 +492,22 @@ export default function App() {
       persistActiveFileId(fresh[0]?.id ?? null);
       setModal(null);
       setSaveStatus('saved');
+
+      const hasSkipped = result.skipped.length > 0;
+      setLastSkippedReport(
+        hasSkipped
+          ? {
+              source: `GitHub: ${result.repo.owner}/${result.repo.repo} (${result.repo.branch})`,
+              importedAt: Date.now(),
+              entries: result.skipped,
+            }
+          : null
+      );
+
       showNotice(
         'info',
-        `Replaced local project with ${fresh.length} ${fresh.length === 1 ? 'file' : 'files'} from ${result.repo.owner}/${result.repo.repo} (${result.repo.branch}).`
+        `Replaced local project with ${fresh.length} ${fresh.length === 1 ? 'file' : 'files'} from ${result.repo.owner}/${result.repo.repo} (${result.repo.branch})${hasSkipped ? ` (${result.skipped.length} skipped)` : ''}.`,
+        { showSkippedAction: hasSkipped }
       );
     },
     [flushPendingSaves, persistActiveFileId, showNotice, syncFilesState]
@@ -621,9 +663,22 @@ export default function App() {
       try {
         const parsed = await parseZipFile(selected);
         if (parsed.files.length === 0) {
-          showNotice('error', 'No readable text files were found in that ZIP.');
+          const hasSkipped = parsed.skipped.length > 0;
+          if (hasSkipped) {
+            setLastSkippedReport({
+              source: `ZIP: ${selected.name}`,
+              importedAt: Date.now(),
+              entries: parsed.skipped,
+            });
+          }
+          showNotice(
+            'error',
+            'No readable text files were found in that ZIP.',
+            { showSkippedAction: hasSkipped }
+          );
           return;
         }
+        setShowZipSkipped(false);
         setDrawerOpen(false);
         setModal({ type: 'import', zipName: selected.name, parsed });
       } catch {
@@ -684,13 +739,26 @@ export default function App() {
         setModal(null);
         setSaveStatus('saved');
 
+        const hasSkipped = modal.parsed.skipped.length > 0;
+        setLastSkippedReport(
+          hasSkipped
+            ? {
+                source: `ZIP: ${modal.zipName}`,
+                importedAt: Date.now(),
+                entries: modal.parsed.skipped,
+              }
+            : null
+        );
+
         const parts: string[] = [];
         if (addedCount > 0) parts.push(`added ${addedCount}`);
         if (updatedCount > 0) parts.push(`updated ${updatedCount}`);
         if (skippedConflicts > 0) parts.push(`kept ${skippedConflicts} existing`);
+        if (hasSkipped) parts.push(`${modal.parsed.skipped.length} skipped`);
         showNotice(
           'info',
-          parts.length > 0 ? `ZIP imported: ${parts.join(', ')}.` : 'No new files were imported.'
+          parts.length > 0 ? `ZIP imported: ${parts.join(', ')}.` : 'No new files were imported.',
+          { showSkippedAction: hasSkipped }
         );
       } catch {
         showNotice('error', 'Failed to import files into browser storage.');
@@ -717,11 +785,22 @@ export default function App() {
       persistActiveFileId(fresh[0]?.id ?? null);
       setModal(null);
       setSaveStatus('saved');
+
+      const hasSkipped = modal.parsed.skipped.length > 0;
+      setLastSkippedReport(
+        hasSkipped
+          ? {
+              source: `ZIP: ${modal.zipName}`,
+              importedAt: Date.now(),
+              entries: modal.parsed.skipped,
+            }
+          : null
+      );
+
       showNotice(
         'info',
-        fresh.length === 1
-          ? 'Project replaced with 1 file.'
-          : `Project replaced with ${fresh.length} files.`
+        `${fresh.length === 1 ? 'Project replaced with 1 file.' : `Project replaced with ${fresh.length} files.`}${hasSkipped ? ` (${modal.parsed.skipped.length} skipped)` : ''}`,
+        { showSkippedAction: hasSkipped }
       );
     } catch {
       showNotice('error', 'Failed to replace project files.');
@@ -796,6 +875,8 @@ export default function App() {
           onRequestImportGitHub={handleRequestImportGitHub}
           onRequestPushGitHub={handleRequestPushGitHub}
           onRequestAndroidWorkflow={handleRequestAndroidWorkflow}
+          skippedCount={lastSkippedReport?.entries.length ?? 0}
+          onRequestViewSkipped={handleRequestViewSkipped}
           isGitHubConnected={Boolean(githubConnection)}
           isBusy={isZipBusy}
         />
@@ -878,6 +959,15 @@ export default function App() {
               }`}
             >
               <span className="min-w-0 flex-1">{notice.message}</span>
+              {notice.showSkippedAction && lastSkippedReport && lastSkippedReport.entries.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setModal({ type: 'skipped-files' })}
+                  className="min-h-[32px] shrink-0 rounded-md border border-current/25 px-2.5 text-xs font-semibold hover:bg-black/5 dark:hover:bg-white/10 whitespace-nowrap"
+                >
+                  View skipped
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setNotice(null)}
@@ -1076,10 +1166,45 @@ export default function App() {
                 </p>
               )}
               {modal.parsed.skipped.length > 0 && (
-                <p className="text-xs text-slate-500 dark:text-[#8b949e]">
-                  Skipped {modal.parsed.skipped.length} binary, duplicate, or invalid{' '}
-                  {modal.parsed.skipped.length === 1 ? 'entry' : 'entries'}.
-                </p>
+                <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50/70 p-2.5 text-xs dark:border-amber-900/60 dark:bg-amber-950/30">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-amber-900 dark:text-amber-200">
+                      Skipped{' '}
+                      <strong className="tabular-nums">{modal.parsed.skipped.length}</strong>{' '}
+                      {modal.parsed.skipped.length === 1 ? 'file' : 'files'}.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowZipSkipped((prev) => !prev)}
+                      className="min-h-[32px] rounded-md px-2 font-semibold text-amber-900 underline underline-offset-2 hover:bg-amber-100 dark:text-amber-200 dark:hover:bg-amber-950/70"
+                    >
+                      {showZipSkipped ? 'Hide details' : 'View details'}
+                    </button>
+                  </div>
+
+                  {showZipSkipped && (
+                    <ul className="max-h-40 space-y-1.5 overflow-y-auto pr-0.5">
+                      {modal.parsed.skipped.map((entry, idx) => (
+                        <li
+                          key={`${entry.path}-${entry.reason}-${idx}`}
+                          className="rounded-md border border-amber-200/80 bg-white p-2 dark:border-amber-900/50 dark:bg-[#0e1116]"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="font-code min-w-0 flex-1 break-all font-semibold text-slate-900 dark:text-[#e6edf3]">
+                              {entry.name}
+                            </span>
+                            <span className="shrink-0 text-right text-amber-700 dark:text-amber-300">
+                              {entry.reason}
+                            </span>
+                          </div>
+                          <p className="font-code mt-0.5 break-all text-[11px] text-slate-500 dark:text-[#8b949e]">
+                            {entry.path}
+                          </p>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
               )}
             </div>
 
@@ -1172,7 +1297,7 @@ export default function App() {
         />
       )}
 
-      {/* Android APK workflow modal (Task 3 Part A) */}
+      {/* Android APK workflow modal (Task 3 Part A-C) */}
       {modal?.type === 'android-workflow' && githubConnection && (
         <AndroidWorkflowModal
           token={githubConnection.token}
@@ -1180,6 +1305,14 @@ export default function App() {
           onClose={() => setModal(null)}
           onOpenImport={() => setModal({ type: 'github-import' })}
           onCommitted={handleWorkflowCommitted}
+        />
+      )}
+
+      {/* Persistent skipped files viewer modal */}
+      {modal?.type === 'skipped-files' && lastSkippedReport && (
+        <SkippedFilesModal
+          report={lastSkippedReport}
+          onClose={() => setModal(null)}
         />
       )}
     </div>

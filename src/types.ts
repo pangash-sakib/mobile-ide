@@ -11,9 +11,21 @@ export type ThemeMode = 'dark' | 'light';
 
 export type SaveStatus = 'saved' | 'saving' | 'error';
 
+export interface SkippedFileEntry {
+  name: string;
+  path: string;
+  reason: string;
+}
+
+export interface ImportSkippedReport {
+  source: string;
+  importedAt: number;
+  entries: SkippedFileEntry[];
+}
+
 export interface ParsedZipResult {
   files: Array<{ path: string; content: string }>;
-  skipped: string[];
+  skipped: SkippedFileEntry[];
 }
 
 export interface GitHubConnection {
@@ -46,7 +58,7 @@ export interface GitHubLinkedRepo {
 export interface GitHubImportResult {
   repo: GitHubLinkedRepo;
   files: Array<{ path: string; content: string }>;
-  skipped: string[];
+  skipped: SkippedFileEntry[];
   truncated: boolean;
 }
 

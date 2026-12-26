@@ -25,6 +25,8 @@ interface GitHubImportModalProps {
   onReplaceAll: (result: GitHubImportResult) => Promise<void>;
 }
 
+const SKIPPED_PREVIEW_PAGE = 50;
+
 export function GitHubImportModal({
   token,
   lastRepo,
@@ -46,6 +48,8 @@ export function GitHubImportModal({
   const [progress, setProgress] = useState<GitHubImportProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loadedResult, setLoadedResult] = useState<GitHubImportResult | null>(null);
+  const [showSkippedList, setShowSkippedList] = useState(false);
+  const [skippedLimit, setSkippedLimit] = useState(SKIPPED_PREVIEW_PAGE);
 
   const mountedRef = useRef(true);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -206,6 +210,8 @@ export function GitHubImportModal({
         return;
       }
 
+      setShowSkippedList(false);
+      setSkippedLimit(SKIPPED_PREVIEW_PAGE);
       setLoadedResult(result);
     } catch (err) {
       if (!mountedRef.current) return;
@@ -295,10 +301,58 @@ export function GitHubImportModal({
               </p>
             )}
             {loadedResult.skipped.length > 0 && (
-              <p className="text-xs text-slate-500 dark:text-[#8b949e]">
-                Skipped {loadedResult.skipped.length} binary, large (&gt;1 MB), duplicate, or invalid{' '}
-                {loadedResult.skipped.length === 1 ? 'entry' : 'entries'}.
-              </p>
+              <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50/70 p-2.5 text-xs dark:border-amber-900/60 dark:bg-amber-950/30">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-amber-900 dark:text-amber-200">
+                    Skipped{' '}
+                    <strong className="tabular-nums">{loadedResult.skipped.length}</strong>{' '}
+                    {loadedResult.skipped.length === 1 ? 'file' : 'files'}.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowSkippedList((prev) => !prev)}
+                    className="min-h-[32px] rounded-md px-2 font-semibold text-amber-900 underline underline-offset-2 hover:bg-amber-100 dark:text-amber-200 dark:hover:bg-amber-950/70"
+                  >
+                    {showSkippedList ? 'Hide details' : 'View details'}
+                  </button>
+                </div>
+
+                {showSkippedList && (
+                  <div className="space-y-1.5">
+                    <ul className="max-h-40 space-y-1.5 overflow-y-auto pr-0.5">
+                      {loadedResult.skipped.slice(0, skippedLimit).map((entry, idx) => (
+                        <li
+                          key={`${entry.path}-${entry.reason}-${idx}`}
+                          className="rounded-md border border-amber-200/80 bg-white p-2 dark:border-amber-900/50 dark:bg-[#0e1116]"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="font-code min-w-0 flex-1 break-all font-semibold text-slate-900 dark:text-[#e6edf3]">
+                              {entry.name}
+                            </span>
+                            <span className="shrink-0 text-right text-amber-700 dark:text-amber-300">
+                              {entry.reason}
+                            </span>
+                          </div>
+                          <p className="font-code mt-0.5 break-all text-[11px] text-slate-500 dark:text-[#8b949e]">
+                            {entry.path}
+                          </p>
+                        </li>
+                      ))}
+                    </ul>
+                    {loadedResult.skipped.length > skippedLimit && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSkippedLimit((prev) => prev + SKIPPED_PREVIEW_PAGE)
+                        }
+                        className="min-h-[36px] w-full rounded-md border border-amber-300 bg-white px-2 py-1 font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-900/60 dark:bg-[#161b22] dark:text-amber-200"
+                      >
+                        Show more ({loadedResult.skipped.length - skippedLimit} left)
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
             )}
             {loadedResult.truncated && (
               <p className="flex items-start gap-2 text-xs text-amber-700 dark:text-amber-300">
