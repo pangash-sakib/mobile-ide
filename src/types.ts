@@ -142,3 +142,11 @@ export interface WorkflowRunInfo {
   createdAt: string | null;
   updatedAt: string | null;
 }
+
+export interface WorkflowFailureDetails {
+  jobName: string | null;
+  failedSteps: string[];
+  errorLines: string[];
+  logUnavailableReason: string | null;
+}
+

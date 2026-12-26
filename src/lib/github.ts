@@ -13,6 +13,7 @@ import type {
   GradleWrapperStatus,
   ProjectFile,
   WorkflowCommitResult,
+  WorkflowFailureDetails,
   WorkflowRunInfo,
   WorkflowRunPhase,
 } from '../types.ts';
@@ -1556,3 +1557,210 @@ export async function fetchNewWorkflowRun(
   };
 }
 
+export function isSafeGitHubRunUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    if (
+      parsed.protocol === 'https:' &&
+      (parsed.hostname === 'github.com' || parsed.hostname.endsWith('.github.com'))
+    ) {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+const ANSI_ESCAPE_REGEX = /\u001b\[[0-9;]*[A-Za-z]/g;
+const LOG_TIMESTAMP_REGEX = /^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s?/;
+const MAX_ERROR_LINES = 25;
+const FALLBACK_TAIL_LINES = 15;
+
+function cleanLogLine(line: string): string {
+  return line.replace(ANSI_ESCAPE_REGEX, '').replace(LOG_TIMESTAMP_REGEX, '').trimEnd();
+}
+
+function isErrorLogLine(line: string): boolean {
+  if (!line.trim()) return false;
+  if (/^##\[(?:group|endgroup|command|debug)\]/i.test(line)) return false;
+  if (/^##\[error\]/i.test(line)) return true;
+  if (/^FAILURE:\s*Build failed/i.test(line)) return true;
+  if (/^>\s*Task\s+.*FAILED$/i.test(line)) return true;
+  if (/^\*\s*What went wrong:/i.test(line)) return true;
+  if (/^e:\s+/i.test(line)) return true;
+  if (
+    /\b(?:error|exception|fatal|failed|cannot find symbol|unresolved reference|could not resolve|could not find|permission denied|no such file)\b/i.test(
+      line
+    )
+  ) {
+    if (/^##\[warning\]/i.test(line)) return false;
+    return true;
+  }
+  return false;
+}
+
+function extractErrorLinesFromLog(rawLog: string): string[] {
+  const cleanedLines = rawLog
+    .split(/\r?\n/)
+    .map(cleanLogLine)
+    .filter((line) => line.trim().length > 0 && !/^##\[(?:group|endgroup)\]/i.test(line));
+
+  const picked: string[] = [];
+  const pushUnique = (line: string) => {
+    const formatted = line.replace(/^##\[error\]\s*/i, 'ERROR: ').trim();
+    if (!formatted) return;
+    if (picked[picked.length - 1] !== formatted) {
+      picked.push(formatted);
+    }
+  };
+
+  for (let i = 0; i < cleanedLines.length; i++) {
+    const line = cleanedLines[i];
+    if (/^\*\s*What went wrong:/i.test(line)) {
+      pushUnique(line);
+      for (let j = i + 1; j <= i + 4 && j < cleanedLines.length; j++) {
+        const next = cleanedLines[j];
+        if (/^\*\s*Try:/i.test(next)) break;
+        pushUnique(next);
+      }
+      continue;
+    }
+
+    if (isErrorLogLine(line)) {
+      pushUnique(line);
+    }
+  }
+
+  if (picked.length > 0) {
+    return picked.slice(-MAX_ERROR_LINES);
+  }
+
+  return cleanedLines.slice(-FALLBACK_TAIL_LINES).map((line) => line.trim());
+}
+
+interface RawWorkflowJobStep {
+  name?: unknown;
+  conclusion?: unknown;
+}
+
+interface RawWorkflowJob {
+  id?: unknown;
+  name?: unknown;
+  conclusion?: unknown;
+  steps?: unknown;
+}
+
+export async function fetchFailedRunLogDetails(
+  rawToken: string,
+  linkedRepo: GitHubLinkedRepo,
+  runId: number
+): Promise<WorkflowFailureDetails> {
+  const token = rawToken.trim();
+  const safeOwner = encodeURIComponent(linkedRepo.owner);
+  const safeRepo = encodeURIComponent(linkedRepo.repo);
+
+  let jobs: RawWorkflowJob[] = [];
+  try {
+    const data = await githubGetJson<{ jobs?: unknown }>(
+      token,
+      `/repos/${safeOwner}/${safeRepo}/actions/runs/${runId}/jobs?per_page=30`
+    );
+    if (Array.isArray(data.jobs)) {
+      jobs = data.jobs.filter(
+        (item): item is RawWorkflowJob => typeof item === 'object' && item !== null
+      );
+    }
+  } catch {
+    return {
+      jobName: null,
+      failedSteps: [],
+      errorLines: [],
+      logUnavailableReason:
+        'Could not load job details from GitHub. Open the run page to inspect the full log.',
+    };
+  }
+
+  const failedJob =
+    jobs.find((j) => j.conclusion === 'failure' || j.conclusion === 'timed_out') ??
+    jobs.find((j) => j.conclusion !== null && j.conclusion !== 'success' && j.conclusion !== 'skipped') ??
+    jobs[0];
+
+  if (!failedJob || typeof failedJob.id !== 'number') {
+    return {
+      jobName: null,
+      failedSteps: [],
+      errorLines: [],
+      logUnavailableReason:
+        'No job logs were available for this run. Open the run page on GitHub for details.',
+    };
+  }
+
+  const jobName = typeof failedJob.name === 'string' ? failedJob.name : null;
+  const failedSteps: string[] = [];
+  if (Array.isArray(failedJob.steps)) {
+    for (const stepItem of failedJob.steps) {
+      if (typeof stepItem !== 'object' || stepItem === null) continue;
+      const step = stepItem as RawWorkflowJobStep;
+      if (
+        typeof step.name === 'string' &&
+        (step.conclusion === 'failure' ||
+          step.conclusion === 'timed_out' ||
+          step.conclusion === 'cancelled')
+      ) {
+        failedSteps.push(step.name);
+      }
+    }
+  }
+
+  try {
+    const response = await fetch(
+      `${GITHUB_API_BASE}/repos/${safeOwner}/${safeRepo}/actions/jobs/${failedJob.id}/logs`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/vnd.github+json',
+          'X-GitHub-Api-Version': GITHUB_API_VERSION,
+        },
+      }
+    );
+
+    if (!response.ok) {
+      return {
+        jobName,
+        failedSteps,
+        errorLines: [],
+        logUnavailableReason: `Could not download the job log (status ${response.status}). Open the run page on GitHub to view the log.`,
+      };
+    }
+
+    const logText = await response.text();
+    const errorLines = extractErrorLinesFromLog(logText);
+    if (errorLines.length === 0) {
+      return {
+        jobName,
+        failedSteps,
+        errorLines: [],
+        logUnavailableReason:
+          'The job log was empty. Open the run page on GitHub to inspect the details.',
+      };
+    }
+
+    return {
+      jobName,
+      failedSteps,
+      errorLines,
+      logUnavailableReason: null,
+    };
+  } catch {
+    return {
+      jobName,
+      failedSteps,
+      errorLines: [],
+      logUnavailableReason:
+        'This browser could not fetch the job log directly from GitHub (often blocked by cross-origin restrictions). Open the run page on GitHub to see the full error log.',
+    };
+  }
+}

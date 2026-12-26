@@ -2,6 +2,7 @@ import {
   AlertCircle,
   CheckCircle2,
   Clock,
+  ExternalLink,
   FolderGit2,
   Loader2,
   Play,
@@ -11,15 +12,18 @@ import {
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   commitWorkflowFile,
+  fetchFailedRunLogDetails,
   fetchNewWorkflowRun,
   fetchWorkflowRunIds,
   inspectAndroidWorkflows,
+  isSafeGitHubRunUrl,
   triggerWorkflowDispatch,
 } from '../lib/github.ts';
 import type {
   AndroidWorkflowInspection,
   GitHubLinkedRepo,
   WorkflowCommitResult,
+  WorkflowFailureDetails,
   WorkflowRunInfo,
   WorkflowRunPhase,
 } from '../types.ts';
@@ -35,6 +39,8 @@ interface ActiveBuildState {
   run: WorkflowRunInfo | null;
   message: string;
   error: string | null;
+  loadingFailureDetails?: boolean;
+  failureDetails?: WorkflowFailureDetails | null;
 }
 
 interface AndroidWorkflowModalProps {
@@ -241,6 +247,25 @@ export function AndroidWorkflowModal({
               run,
               message: `Run #${run.id} failed${detail}.`,
               error: null,
+              loadingFailureDetails: true,
+              failureDetails: null,
+            });
+
+            const failureDetails = await fetchFailedRunLogDetails(
+              token,
+              linkedRepo,
+              run.id
+            );
+            if (!mountedRef.current || pollSessionRef.current !== sessionId) return;
+
+            setBuildState({
+              workflowPath,
+              phase: 'failed',
+              run,
+              message: `Run #${run.id} failed${detail}.`,
+              error: null,
+              loadingFailureDetails: false,
+              failureDetails,
             });
             return;
           }
@@ -484,54 +509,130 @@ export function AndroidWorkflowModal({
                 ))}
               </ul>
 
-              {buildState && (
-                <div
-                  role="status"
-                  className={`space-y-1.5 rounded-lg border p-3 text-xs leading-relaxed ${
-                    buildState.phase === 'success'
-                      ? 'border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-900/70 dark:bg-emerald-950/40 dark:text-emerald-200'
-                      : buildState.phase === 'failed'
-                        ? 'border-red-300 bg-red-50 text-red-900 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-200'
-                        : buildState.phase === 'running'
-                          ? 'border-blue-300 bg-blue-50 text-blue-900 dark:border-blue-900/70 dark:bg-blue-950/40 dark:text-blue-200'
-                          : 'border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-900/70 dark:bg-amber-950/40 dark:text-amber-200'
-                  }`}
-                >
-                  <div className="flex items-center gap-2 font-semibold">
-                    {buildState.phase === 'success' && (
-                      <CheckCircle2 className="h-4 w-4 shrink-0" />
-                    )}
-                    {buildState.phase === 'failed' && (
-                      <XCircle className="h-4 w-4 shrink-0" />
-                    )}
-                    {buildState.phase === 'running' && (
-                      <Loader2 className="h-4 w-4 animate-spin shrink-0" />
-                    )}
-                    {(buildState.phase === 'starting' ||
-                      buildState.phase === 'queued') && (
-                      <Clock className="h-4 w-4 shrink-0" />
-                    )}
-                    <span>
-                      {buildState.phase === 'success'
-                        ? 'Success'
+              {buildState && (() => {
+                const safeRunUrl = isSafeGitHubRunUrl(buildState.run?.htmlUrl);
+                return (
+                  <div
+                    role="status"
+                    className={`space-y-2 rounded-lg border p-3 text-xs leading-relaxed ${
+                      buildState.phase === 'success'
+                        ? 'border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-900/70 dark:bg-emerald-950/40 dark:text-emerald-200'
                         : buildState.phase === 'failed'
-                          ? 'Failed'
+                          ? 'border-red-300 bg-red-50 text-red-900 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-200'
                           : buildState.phase === 'running'
-                            ? 'Running'
-                            : 'Queued'}
-                    </span>
+                            ? 'border-blue-300 bg-blue-50 text-blue-900 dark:border-blue-900/70 dark:bg-blue-950/40 dark:text-blue-200'
+                            : 'border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-900/70 dark:bg-amber-950/40 dark:text-amber-200'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 font-semibold">
+                      {buildState.phase === 'success' && (
+                        <CheckCircle2 className="h-4 w-4 shrink-0" />
+                      )}
+                      {buildState.phase === 'failed' && (
+                        <XCircle className="h-4 w-4 shrink-0" />
+                      )}
+                      {buildState.phase === 'running' && (
+                        <Loader2 className="h-4 w-4 animate-spin shrink-0" />
+                      )}
+                      {(buildState.phase === 'starting' ||
+                        buildState.phase === 'queued') && (
+                        <Clock className="h-4 w-4 shrink-0" />
+                      )}
+                      <span>
+                        {buildState.phase === 'success'
+                          ? 'Success'
+                          : buildState.phase === 'failed'
+                            ? 'Failed'
+                            : buildState.phase === 'running'
+                              ? 'Running'
+                              : 'Queued'}
+                      </span>
+                    </div>
+                    <p>{buildState.message}</p>
+                    {buildState.error && (
+                      <p className="font-medium">{buildState.error}</p>
+                    )}
+
+                    {buildState.phase === 'failed' && buildState.loadingFailureDetails && (
+                      <p className="flex items-center gap-1.5 text-[11px] opacity-85">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                        Loading error lines from job log...
+                      </p>
+                    )}
+
+                    {buildState.phase === 'failed' && buildState.failureDetails && (
+                      <div className="space-y-1.5">
+                        {(buildState.failureDetails.jobName ||
+                          buildState.failureDetails.failedSteps.length > 0) && (
+                          <p className="text-[11px]">
+                            {buildState.failureDetails.jobName && (
+                              <>
+                                Job:{' '}
+                                <span className="font-code font-semibold">
+                                  {buildState.failureDetails.jobName}
+                                </span>
+                              </>
+                            )}
+                            {buildState.failureDetails.jobName &&
+                              buildState.failureDetails.failedSteps.length > 0 &&
+                              ' · '}
+                            {buildState.failureDetails.failedSteps.length > 0 && (
+                              <>
+                                Failed step:{' '}
+                                <span className="font-code font-semibold">
+                                  {buildState.failureDetails.failedSteps.join(', ')}
+                                </span>
+                              </>
+                            )}
+                          </p>
+                        )}
+
+                        {buildState.failureDetails.errorLines.length > 0 ? (
+                          <pre className="font-code max-h-48 overflow-auto rounded-md border border-red-200 bg-white p-2.5 text-[11px] leading-relaxed text-red-950 dark:border-red-900/60 dark:bg-[#0e1116] dark:text-red-200">
+                            <code>{buildState.failureDetails.errorLines.join('\n')}</code>
+                          </pre>
+                        ) : (
+                          buildState.failureDetails.logUnavailableReason && (
+                            <p className="text-[11px] opacity-90">
+                              {buildState.failureDetails.logUnavailableReason}
+                            </p>
+                          )
+                        )}
+                      </div>
+                    )}
+
+                    {buildState.phase === 'success' && safeRunUrl && (
+                      <a
+                        href={safeRunUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 whitespace-nowrap"
+                      >
+                        <ExternalLink className="h-4 w-4 shrink-0" />
+                        Open run page to download APK
+                      </a>
+                    )}
+
+                    {buildState.phase === 'failed' && safeRunUrl && (
+                      <a
+                        href={safeRunUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg border border-red-300 bg-white px-3.5 py-2 text-xs font-semibold text-red-800 transition-colors hover:bg-red-100 dark:border-red-900/70 dark:bg-[#161b22] dark:text-red-200 dark:hover:bg-red-950/60 whitespace-nowrap"
+                      >
+                        <ExternalLink className="h-4 w-4 shrink-0" />
+                        Open run on GitHub
+                      </a>
+                    )}
+
+                    {isBuildActive && (
+                      <p className="text-[11px] opacity-80">
+                        Checking status every 5 seconds while this dialog stays open.
+                      </p>
+                    )}
                   </div>
-                  <p>{buildState.message}</p>
-                  {buildState.error && (
-                    <p className="font-medium">{buildState.error}</p>
-                  )}
-                  {isBuildActive && (
-                    <p className="text-[11px] opacity-80">
-                      Checking status every 5 seconds while this dialog stays open.
-                    </p>
-                  )}
-                </div>
-              )}
+                );
+              })()}
 
               <p className="text-[11px] leading-relaxed text-slate-500 dark:text-[#8b949e]">
                 Starting a build and reading its status requires Actions (Read and write) permission on your fine-grained GitHub token.
