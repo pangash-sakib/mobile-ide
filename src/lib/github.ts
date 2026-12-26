@@ -998,7 +998,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"`;
@@ -1059,6 +1059,68 @@ async function fetchBlobText(
   }
   const bytes = decodeBase64ToBytes(blob.content);
   return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+}
+
+const MAX_GRADLEW_BYTES = 64_000;
+
+function validateGradleWrapperScript(scriptText: string): {
+  valid: boolean;
+  reason: string | null;
+} {
+  if (!scriptText || scriptText.trim().length === 0) {
+    return { valid: false, reason: 'gradlew is empty' };
+  }
+  if (scriptText.includes('\0')) {
+    return { valid: false, reason: 'gradlew appears to be binary or corrupted' };
+  }
+
+  const firstLine = scriptText.split(/\r?\n/, 1)[0] ?? '';
+  if (
+    !/^#!\s*(?:\/(?:usr\/)?bin\/(?:sh|bash)|\/usr\/bin\/env\s+(?:sh|bash))(?:\s|$)/.test(
+      firstLine
+    )
+  ) {
+    return {
+      valid: false,
+      reason:
+        'gradlew does not start with a standard shell shebang (#!/bin/sh or #!/usr/bin/env sh)',
+    };
+  }
+
+  const codeLines = scriptText
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*#/.test(line))
+    .join('\n');
+
+  const referencesWrapperJar = /(?:gradle\/wrapper\/)?gradle-wrapper\.jar\b/i.test(
+    codeLines
+  );
+  if (!referencesWrapperJar) {
+    return {
+      valid: false,
+      reason: 'gradlew does not reference gradle-wrapper.jar',
+    };
+  }
+
+  const invokesJavaCmd =
+    /\bJAVACMD\b/.test(codeLines) &&
+    /\b(?:exec\s+[^\r\n]*\$[{"]?JAVACMD|\bjava\b)/i.test(codeLines);
+  const launchesWrapperViaJava =
+    (invokesJavaCmd &&
+      (/\borg\.gradle\.wrapper\.GradleWrapperMain\b/.test(codeLines) ||
+        /-jar\b/.test(codeLines))) ||
+    /\bjava\b[^\r\n]*(?:org\.gradle\.wrapper\.GradleWrapperMain|gradle-wrapper\.jar)/i.test(
+      codeLines
+    );
+
+  if (!launchesWrapperViaJava) {
+    return {
+      valid: false,
+      reason: 'gradlew does not start gradle-wrapper.jar through Java',
+    };
+  }
+
+  return { valid: true, reason: null };
 }
 
 export async function inspectAndroidWorkflows(
@@ -1126,7 +1188,8 @@ export async function inspectAndroidWorkflows(
   const hasRootBuildGradle =
     blobsByLower.has('build.gradle') || blobsByLower.has('build.gradle.kts');
 
-  const hasGradlew = blobsByLower.has('gradlew');
+  const gradlewBlob = blobsByLower.get('gradlew');
+  const hasGradlew = Boolean(gradlewBlob);
   const hasWrapperJar = blobsByLower.has('gradle/wrapper/gradle-wrapper.jar');
   const wrapperPropsBlob = blobsByLower.get('gradle/wrapper/gradle-wrapper.properties');
   const hasWrapperProps = Boolean(wrapperPropsBlob);
@@ -1176,12 +1239,56 @@ export async function inspectAndroidWorkflows(
     missingItems.push('AndroidManifest.xml');
   }
 
+  let isValidWrapperScript = false;
+  let invalidWrapperReason: string | null = null;
+  if (wrapperStatus === 'complete' && gradlewBlob) {
+    if ((gradlewBlob.size ?? 0) > MAX_GRADLEW_BYTES) {
+      invalidWrapperReason =
+        'gradlew is unusually large and does not look like a standard wrapper script';
+    } else {
+      try {
+        const gradlewText = await fetchBlobText(
+          rawToken,
+          safeOwner,
+          safeRepo,
+          gradlewBlob.sha
+        );
+        if (gradlewText === null) {
+          invalidWrapperReason =
+            'could not read gradlew to verify it is a standard wrapper script';
+        } else {
+          const check = validateGradleWrapperScript(gradlewText);
+          isValidWrapperScript = check.valid;
+          invalidWrapperReason = check.reason;
+        }
+      } catch {
+        invalidWrapperReason =
+          'could not read gradlew to verify it is a standard wrapper script';
+      }
+    }
+  }
+
   if (wrapperStatus === 'complete') {
-    notes.push(
-      detectedGradleVersion
-        ? `Gradle wrapper found (Gradle ${detectedGradleVersion}). The workflow uses ./gradlew assembleDebug.`
-        : 'Gradle wrapper found. The workflow uses ./gradlew assembleDebug.'
-    );
+    if (isValidWrapperScript) {
+      notes.push(
+        detectedGradleVersion
+          ? `Gradle wrapper found (Gradle ${detectedGradleVersion}). The workflow uses ./gradlew assembleDebug.`
+          : 'Gradle wrapper found. The workflow uses ./gradlew assembleDebug.'
+      );
+    } else {
+      const versionToUse = detectedGradleVersion ?? DEFAULT_FALLBACK_GRADLE_VERSION;
+      const reasonText =
+        invalidWrapperReason ??
+        'gradlew is not a valid standard wrapper script that starts gradle-wrapper.jar through Java';
+      missingItems.push(
+        `Invalid Gradle wrapper script: ${reasonText}. Using gradle/actions/setup-gradle with Gradle ${versionToUse} and running "gradle assembleDebug --no-daemon" instead of ./gradlew.`
+      );
+      notes.push(
+        detectedGradleVersion
+          ? `Using gradle/actions/setup-gradle with Gradle ${detectedGradleVersion} (from gradle-wrapper.properties) instead of ./gradlew because ${reasonText}.`
+          : `Using gradle/actions/setup-gradle with Gradle ${DEFAULT_FALLBACK_GRADLE_VERSION} instead of ./gradlew because ${reasonText}. Change gradle-version if your project needs a different version.`
+      );
+    }
   } else if (wrapperStatus === 'partial') {
     const missingWrapperParts: string[] = [];
     if (!hasGradlew) missingWrapperParts.push('gradlew');
@@ -1227,7 +1334,7 @@ export async function inspectAndroidWorkflows(
 
   const apkWorkflows = workflows.filter((w) => w.buildsApk);
   const existingWorkflowPathsLower = new Set(workflows.map((w) => w.path.toLowerCase()));
-  const proposedUsesWrapper = wrapperStatus === 'complete';
+  const proposedUsesWrapper = wrapperStatus === 'complete' && isValidWrapperScript;
   const proposedGradleVersion = proposedUsesWrapper
     ? detectedGradleVersion
     : (detectedGradleVersion ?? DEFAULT_FALLBACK_GRADLE_VERSION);
