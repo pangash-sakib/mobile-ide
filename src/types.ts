@@ -130,3 +130,15 @@ export interface WorkflowCommitResult {
   content: string;
 }
 
+export type WorkflowRunPhase = 'starting' | 'queued' | 'running' | 'success' | 'failed';
+
+export interface WorkflowRunInfo {
+  id: number;
+  workflowPath: string;
+  status: string | null;
+  conclusion: string | null;
+  phase: WorkflowRunPhase;
+  htmlUrl: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+}

@@ -1,12 +1,41 @@
-import { AlertCircle, CheckCircle2, FolderGit2, RefreshCw } from 'lucide-react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Clock,
+  FolderGit2,
+  Loader2,
+  Play,
+  RefreshCw,
+  XCircle,
+} from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { commitWorkflowFile, inspectAndroidWorkflows } from '../lib/github.ts';
+import {
+  commitWorkflowFile,
+  fetchNewWorkflowRun,
+  fetchWorkflowRunIds,
+  inspectAndroidWorkflows,
+  triggerWorkflowDispatch,
+} from '../lib/github.ts';
 import type {
   AndroidWorkflowInspection,
   GitHubLinkedRepo,
   WorkflowCommitResult,
+  WorkflowRunInfo,
+  WorkflowRunPhase,
 } from '../types.ts';
 import { Modal } from './Modal.tsx';
+
+const POLL_INTERVAL_MS = 5000;
+const MAX_WAIT_FOR_RUN_MS = 90_000;
+const MAX_CONSECUTIVE_POLL_ERRORS = 3;
+
+interface ActiveBuildState {
+  workflowPath: string;
+  phase: WorkflowRunPhase;
+  run: WorkflowRunInfo | null;
+  message: string;
+  error: string | null;
+}
 
 interface AndroidWorkflowModalProps {
   token: string;
@@ -28,20 +57,34 @@ export function AndroidWorkflowModal({
   const [confirmed, setConfirmed] = useState(false);
   const [committing, setCommitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [buildState, setBuildState] = useState<ActiveBuildState | null>(null);
 
   const mountedRef = useRef(true);
+  const pollTimerRef = useRef<number | null>(null);
+  const pollSessionRef = useRef(0);
+
+  const stopPolling = useCallback(() => {
+    pollSessionRef.current += 1;
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      stopPolling();
     };
-  }, []);
+  }, [stopPolling]);
 
   const runInspection = useCallback(async () => {
+    stopPolling();
     if (!linkedRepo) {
       setLoading(false);
       setInspection(null);
+      setBuildState(null);
       return;
     }
 
@@ -49,6 +92,7 @@ export function AndroidWorkflowModal({
     setError(null);
     setConfirmed(false);
     setInspection(null);
+    setBuildState(null);
 
     try {
       const result = await inspectAndroidWorkflows(token, linkedRepo);
@@ -66,11 +110,174 @@ export function AndroidWorkflowModal({
         setLoading(false);
       }
     }
-  }, [token, linkedRepo]);
+  }, [token, linkedRepo, stopPolling]);
 
   useEffect(() => {
     void runInspection();
   }, [runInspection]);
+
+  const handleStartBuild = useCallback(
+    async (workflowPath: string) => {
+      if (!linkedRepo) return;
+      stopPolling();
+      const sessionId = pollSessionRef.current;
+
+      setBuildState({
+        workflowPath,
+        phase: 'starting',
+        run: null,
+        message: `Starting build on ${linkedRepo.branch}...`,
+        error: null,
+      });
+
+      const previousRunIds = await fetchWorkflowRunIds(
+        token,
+        linkedRepo,
+        workflowPath
+      );
+      if (!mountedRef.current || pollSessionRef.current !== sessionId) return;
+
+      const dispatchedAtMs = Date.now();
+
+      try {
+        await triggerWorkflowDispatch(token, linkedRepo, workflowPath);
+      } catch (err) {
+        if (!mountedRef.current || pollSessionRef.current !== sessionId) return;
+        setBuildState({
+          workflowPath,
+          phase: 'failed',
+          run: null,
+          message: 'Could not start build.',
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Could not start the workflow.',
+        });
+        return;
+      }
+
+      if (!mountedRef.current || pollSessionRef.current !== sessionId) return;
+
+      setBuildState({
+        workflowPath,
+        phase: 'queued',
+        run: null,
+        message: 'Waiting for GitHub Actions to queue the run...',
+        error: null,
+      });
+
+      let trackedRunId: number | null = null;
+      let consecutiveErrors = 0;
+
+      const pollOnce = async () => {
+        if (!mountedRef.current || pollSessionRef.current !== sessionId) return;
+
+        try {
+          const run = await fetchNewWorkflowRun(
+            token,
+            linkedRepo,
+            workflowPath,
+            previousRunIds,
+            dispatchedAtMs,
+            trackedRunId
+          );
+          if (!mountedRef.current || pollSessionRef.current !== sessionId) return;
+          consecutiveErrors = 0;
+
+          if (!run) {
+            if (Date.now() - dispatchedAtMs > MAX_WAIT_FOR_RUN_MS) {
+              setBuildState({
+                workflowPath,
+                phase: 'failed',
+                run: null,
+                message: 'Build run did not appear in time.',
+                error:
+                  'GitHub accepted the build request, but the run has not shown up yet. Check the Actions tab on GitHub.',
+              });
+              return;
+            }
+            pollTimerRef.current = window.setTimeout(
+              () => void pollOnce(),
+              POLL_INTERVAL_MS
+            );
+            return;
+          }
+
+          trackedRunId = run.id;
+
+          if (run.phase === 'queued') {
+            setBuildState({
+              workflowPath,
+              phase: 'queued',
+              run,
+              message: `Run #${run.id} is queued on GitHub Actions...`,
+              error: null,
+            });
+          } else if (run.phase === 'running') {
+            setBuildState({
+              workflowPath,
+              phase: 'running',
+              run,
+              message: `Run #${run.id} is building the APK...`,
+              error: null,
+            });
+          } else if (run.phase === 'success') {
+            setBuildState({
+              workflowPath,
+              phase: 'success',
+              run,
+              message: `Run #${run.id} finished successfully.`,
+              error: null,
+            });
+            return;
+          } else {
+            const detail =
+              run.conclusion && run.conclusion !== 'failure'
+                ? ` (${run.conclusion.replace(/_/g, ' ')})`
+                : '';
+            setBuildState({
+              workflowPath,
+              phase: 'failed',
+              run,
+              message: `Run #${run.id} failed${detail}.`,
+              error: null,
+            });
+            return;
+          }
+        } catch (err) {
+          if (!mountedRef.current || pollSessionRef.current !== sessionId) return;
+          consecutiveErrors += 1;
+          if (consecutiveErrors >= MAX_CONSECUTIVE_POLL_ERRORS) {
+            setBuildState({
+              workflowPath,
+              phase: 'failed',
+              run: null,
+              message: 'Stopped checking build status.',
+              error:
+                err instanceof Error
+                  ? err.message
+                  : 'Could not read workflow run status.',
+            });
+            return;
+          }
+        }
+
+        pollTimerRef.current = window.setTimeout(
+          () => void pollOnce(),
+          POLL_INTERVAL_MS
+        );
+      };
+
+      pollTimerRef.current = window.setTimeout(() => void pollOnce(), 2500);
+    },
+    [linkedRepo, stopPolling, token]
+  );
+
+  const isBuildActive =
+    buildState !== null &&
+    (buildState.phase === 'starting' ||
+      buildState.phase === 'queued' ||
+      buildState.phase === 'running');
 
   const handleCommit = async () => {
     if (!linkedRepo || !inspection || !confirmed) return;
@@ -230,26 +437,105 @@ export function AndroidWorkflowModal({
                 {inspection.apkWorkflows.map((wf) => (
                   <li
                     key={wf.path}
-                    className="space-y-1 rounded-lg border border-slate-200 p-3 text-xs dark:border-[#2b323b]"
+                    className="space-y-2.5 rounded-lg border border-slate-200 p-3 text-xs dark:border-[#2b323b]"
                   >
-                    <p className="font-code font-semibold text-slate-900 dark:text-[#e6edf3]">
-                      {wf.path}
-                    </p>
-                    {wf.name && (
-                      <p className="text-slate-600 dark:text-[#c9d1d9]">{wf.name}</p>
+                    <div className="space-y-1">
+                      <p className="font-code font-semibold text-slate-900 dark:text-[#e6edf3]">
+                        {wf.path}
+                      </p>
+                      {wf.name && (
+                        <p className="text-slate-600 dark:text-[#c9d1d9]">{wf.name}</p>
+                      )}
+                      <p className="text-slate-500 dark:text-[#8b949e]">
+                        {wf.hasWorkflowDispatch
+                          ? 'Supports manual trigger'
+                          : 'No workflow_dispatch trigger yet'}
+                        {' · '}
+                        {wf.uploadsArtifact
+                          ? 'Uploads artifact'
+                          : 'No upload-artifact step detected'}
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={!wf.hasWorkflowDispatch || isBuildActive}
+                      onClick={() => void handleStartBuild(wf.path)}
+                      className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap"
+                    >
+                      {isBuildActive && buildState?.workflowPath === wf.path ? (
+                        <Loader2 className="h-4 w-4 animate-spin shrink-0" />
+                      ) : (
+                        <Play className="h-4 w-4 shrink-0" />
+                      )}
+                      {isBuildActive && buildState?.workflowPath === wf.path
+                        ? buildState.phase === 'running'
+                          ? 'Building...'
+                          : 'Queued...'
+                        : 'Build'}
+                    </button>
+
+                    {!wf.hasWorkflowDispatch && (
+                      <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                        Add workflow_dispatch: to this workflow on GitHub to start builds from here.
+                      </p>
                     )}
-                    <p className="text-slate-500 dark:text-[#8b949e]">
-                      {wf.hasWorkflowDispatch
-                        ? 'Supports manual trigger'
-                        : 'No workflow_dispatch trigger yet'}
-                      {' · '}
-                      {wf.uploadsArtifact
-                        ? 'Uploads artifact'
-                        : 'No upload-artifact step detected'}
-                    </p>
                   </li>
                 ))}
               </ul>
+
+              {buildState && (
+                <div
+                  role="status"
+                  className={`space-y-1.5 rounded-lg border p-3 text-xs leading-relaxed ${
+                    buildState.phase === 'success'
+                      ? 'border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-900/70 dark:bg-emerald-950/40 dark:text-emerald-200'
+                      : buildState.phase === 'failed'
+                        ? 'border-red-300 bg-red-50 text-red-900 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-200'
+                        : buildState.phase === 'running'
+                          ? 'border-blue-300 bg-blue-50 text-blue-900 dark:border-blue-900/70 dark:bg-blue-950/40 dark:text-blue-200'
+                          : 'border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-900/70 dark:bg-amber-950/40 dark:text-amber-200'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 font-semibold">
+                    {buildState.phase === 'success' && (
+                      <CheckCircle2 className="h-4 w-4 shrink-0" />
+                    )}
+                    {buildState.phase === 'failed' && (
+                      <XCircle className="h-4 w-4 shrink-0" />
+                    )}
+                    {buildState.phase === 'running' && (
+                      <Loader2 className="h-4 w-4 animate-spin shrink-0" />
+                    )}
+                    {(buildState.phase === 'starting' ||
+                      buildState.phase === 'queued') && (
+                      <Clock className="h-4 w-4 shrink-0" />
+                    )}
+                    <span>
+                      {buildState.phase === 'success'
+                        ? 'Success'
+                        : buildState.phase === 'failed'
+                          ? 'Failed'
+                          : buildState.phase === 'running'
+                            ? 'Running'
+                            : 'Queued'}
+                    </span>
+                  </div>
+                  <p>{buildState.message}</p>
+                  {buildState.error && (
+                    <p className="font-medium">{buildState.error}</p>
+                  )}
+                  {isBuildActive && (
+                    <p className="text-[11px] opacity-80">
+                      Checking status every 5 seconds while this dialog stays open.
+                    </p>
+                  )}
+                </div>
+              )}
+
+              <p className="text-[11px] leading-relaxed text-slate-500 dark:text-[#8b949e]">
+                Starting a build and reading its status requires Actions (Read and write) permission on your fine-grained GitHub token.
+              </p>
 
               {inspection.project.missingItems.length > 0 && (
                 <div className="space-y-1 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-900/70 dark:bg-amber-950/40 dark:text-amber-200">
@@ -265,8 +551,9 @@ export function AndroidWorkflowModal({
               <div className="flex justify-end gap-2">
                 <button
                   type="button"
+                  disabled={isBuildActive}
                   onClick={() => void runInspection()}
-                  className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-3.5 py-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-100 dark:border-[#2b323b] dark:text-[#c9d1d9] dark:hover:bg-[#1c2128]"
+                  className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-3.5 py-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50 dark:border-[#2b323b] dark:text-[#c9d1d9] dark:hover:bg-[#1c2128]"
                 >
                   <RefreshCw className="h-4 w-4" />
                   Check again
@@ -274,7 +561,7 @@ export function AndroidWorkflowModal({
                 <button
                   type="button"
                   onClick={onClose}
-                  className="min-h-[44px] rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-blue-700"
+                  className="min-h-[44px] rounded-lg border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-100 dark:border-[#2b323b] dark:text-[#c9d1d9] dark:hover:bg-[#1c2128]"
                 >
                   Close
                 </button>

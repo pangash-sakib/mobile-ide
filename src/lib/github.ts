@@ -13,6 +13,8 @@ import type {
   GradleWrapperStatus,
   ProjectFile,
   WorkflowCommitResult,
+  WorkflowRunInfo,
+  WorkflowRunPhase,
 } from '../types.ts';
 import { normalizePath } from './language.ts';
 
@@ -255,6 +257,10 @@ async function githubRequestJson<T>(
       `GitHub request failed (status ${response.status}).`,
       { retryable: isTransient }
     );
+  }
+
+  if (response.status === 204 || response.status === 205) {
+    return undefined as T;
   }
 
   try {
@@ -1372,3 +1378,181 @@ export async function commitWorkflowFile(
     content,
   };
 }
+
+function getWorkflowFileName(workflowPath: string): string {
+  const parts = normalizePath(workflowPath).split('/');
+  return parts[parts.length - 1] ?? workflowPath;
+}
+
+function mapWorkflowRunPhase(
+  status: string | null,
+  conclusion: string | null
+): WorkflowRunPhase {
+  if (status === 'completed') {
+    return conclusion === 'success' ? 'success' : 'failed';
+  }
+  if (status === 'in_progress') {
+    return 'running';
+  }
+  return 'queued';
+}
+
+interface RawWorkflowRun {
+  id?: unknown;
+  status?: unknown;
+  conclusion?: unknown;
+  html_url?: unknown;
+  created_at?: unknown;
+  updated_at?: unknown;
+}
+
+export async function triggerWorkflowDispatch(
+  rawToken: string,
+  linkedRepo: GitHubLinkedRepo,
+  workflowPath: string
+): Promise<void> {
+  const { owner, repo, branch } = linkedRepo;
+  const safeOwner = encodeURIComponent(owner);
+  const safeRepo = encodeURIComponent(repo);
+  const workflowFile = encodeURIComponent(getWorkflowFileName(workflowPath));
+
+  try {
+    await githubRequestJson<void>(
+      rawToken,
+      'POST',
+      `/repos/${safeOwner}/${safeRepo}/actions/workflows/${workflowFile}/dispatches`,
+      { ref: branch }
+    );
+  } catch (err) {
+    if (err instanceof GitHubApiError) {
+      if (err.status === 403 && err.rateLimitWaitMs === null) {
+        throw new Error(
+          'GitHub denied starting this workflow. On your fine-grained token, enable "Actions: Read and write", then try again.'
+        );
+      }
+      if (err.status === 422) {
+        throw new Error(
+          `GitHub could not start this workflow on branch "${branch}". Check that the workflow has a "workflow_dispatch:" trigger on that branch.`
+        );
+      }
+    }
+    throw err instanceof Error ? err : new Error('Could not start the workflow.');
+  }
+}
+
+export async function fetchWorkflowRunIds(
+  rawToken: string,
+  linkedRepo: GitHubLinkedRepo,
+  workflowPath: string
+): Promise<Set<number>> {
+  const { owner, repo, branch } = linkedRepo;
+  const safeOwner = encodeURIComponent(owner);
+  const safeRepo = encodeURIComponent(repo);
+  const workflowFile = encodeURIComponent(getWorkflowFileName(workflowPath));
+  const safeBranch = encodeURIComponent(branch);
+
+  try {
+    const data = await githubGetJson<{ workflow_runs?: unknown }>(
+      rawToken,
+      `/repos/${safeOwner}/${safeRepo}/actions/workflows/${workflowFile}/runs?branch=${safeBranch}&event=workflow_dispatch&per_page=10`
+    );
+    const ids = new Set<number>();
+    if (Array.isArray(data.workflow_runs)) {
+      for (const item of data.workflow_runs) {
+        const raw = item as RawWorkflowRun;
+        if (typeof raw.id === 'number') {
+          ids.add(raw.id);
+        }
+      }
+    }
+    return ids;
+  } catch {
+    return new Set<number>();
+  }
+}
+
+export async function fetchNewWorkflowRun(
+  rawToken: string,
+  linkedRepo: GitHubLinkedRepo,
+  workflowPath: string,
+  existingRunIds: Set<number>,
+  dispatchedAtMs: number,
+  trackedRunId?: number | null
+): Promise<WorkflowRunInfo | null> {
+  const { owner, repo, branch } = linkedRepo;
+  const safeOwner = encodeURIComponent(owner);
+  const safeRepo = encodeURIComponent(repo);
+  const workflowFile = encodeURIComponent(getWorkflowFileName(workflowPath));
+  const safeBranch = encodeURIComponent(branch);
+
+  let data: { workflow_runs?: unknown };
+  try {
+    data = await githubGetJson<{ workflow_runs?: unknown }>(
+      rawToken,
+      `/repos/${safeOwner}/${safeRepo}/actions/workflows/${workflowFile}/runs?branch=${safeBranch}&event=workflow_dispatch&per_page=10`
+    );
+  } catch (err) {
+    if (
+      err instanceof GitHubApiError &&
+      err.status === 403 &&
+      err.rateLimitWaitMs === null
+    ) {
+      throw new Error(
+        'GitHub denied reading workflow runs. On your fine-grained token, enable "Actions: Read and write", then try again.'
+      );
+    }
+    throw err instanceof Error ? err : new Error('Could not check workflow status.');
+  }
+
+  if (!Array.isArray(data.workflow_runs)) {
+    return null;
+  }
+
+  let matched: RawWorkflowRun | null = null;
+  for (const item of data.workflow_runs) {
+    if (typeof item !== 'object' || item === null) continue;
+    const raw = item as RawWorkflowRun;
+    if (typeof raw.id !== 'number') continue;
+
+    if (typeof trackedRunId === 'number') {
+      if (raw.id === trackedRunId) {
+        matched = raw;
+        break;
+      }
+      continue;
+    }
+
+    if (existingRunIds.has(raw.id)) {
+      continue;
+    }
+
+    if (typeof raw.created_at === 'string') {
+      const createdMs = Date.parse(raw.created_at);
+      if (!Number.isNaN(createdMs) && createdMs < dispatchedAtMs - 30_000) {
+        continue;
+      }
+    }
+
+    matched = raw;
+    break;
+  }
+
+  if (!matched || typeof matched.id !== 'number') {
+    return null;
+  }
+
+  const status = typeof matched.status === 'string' ? matched.status : null;
+  const conclusion = typeof matched.conclusion === 'string' ? matched.conclusion : null;
+
+  return {
+    id: matched.id,
+    workflowPath,
+    status,
+    conclusion,
+    phase: mapWorkflowRunPhase(status, conclusion),
+    htmlUrl: typeof matched.html_url === 'string' ? matched.html_url : null,
+    createdAt: typeof matched.created_at === 'string' ? matched.created_at : null,
+    updatedAt: typeof matched.updated_at === 'string' ? matched.updated_at : null,
+  };
+}
+

@@ -271,7 +271,7 @@ export const FileDrawer = memo(function FileDrawer({
               className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50 dark:border-[#2b323b] dark:bg-[#1c2128] dark:text-[#e6edf3] dark:hover:bg-[#262c36] whitespace-nowrap"
             >
               <Package className="h-4 w-4 shrink-0" />
-              APK workflow
+              Build APK
             </button>
           </div>
         ) : (
