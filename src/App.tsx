@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import type { ChangeEvent, FormEvent } from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AndroidWorkflowModal } from './components/AndroidWorkflowModal.tsx';
 import { CodeEditor } from './components/CodeEditor.tsx';
 import { FileDrawer } from './components/FileDrawer.tsx';
 import { GitHubImportModal } from './components/GitHubImportModal.tsx';
@@ -46,6 +47,7 @@ import type {
   ProjectFile,
   SaveStatus,
   ThemeMode,
+  WorkflowCommitResult,
 } from './types.ts';
 
 type ActiveModal =
@@ -56,6 +58,7 @@ type ActiveModal =
   | { type: 'settings' }
   | { type: 'github-import' }
   | { type: 'github-push' }
+  | { type: 'android-workflow' }
   | null;
 
 interface Notice {
@@ -314,6 +317,15 @@ export default function App() {
     setModal({ type: 'github-push' });
   }, [githubConnection]);
 
+  const handleRequestAndroidWorkflow = useCallback(() => {
+    setDrawerOpen(false);
+    if (!githubConnection) {
+      setModal({ type: 'settings' });
+      return;
+    }
+    setModal({ type: 'android-workflow' });
+  }, [githubConnection]);
+
   const getLatestFiles = useCallback(async () => {
     await flushPendingSaves();
     return getCurrentFilesList();
@@ -343,6 +355,32 @@ export default function App() {
       );
     },
     [showNotice]
+  );
+
+  const handleWorkflowCommitted = useCallback(
+    async (result: WorkflowCommitResult) => {
+      await flushPendingSaves();
+      await setMeta(META_KEYS.GITHUB_REPO, result.repo);
+      setGithubRepo(result.repo);
+
+      const current = getCurrentFilesList();
+      const existsLocally = current.some(
+        (f) => f.path.toLowerCase() === result.path.toLowerCase()
+      );
+      if (!existsLocally) {
+        const created = makeFile(result.path, result.content);
+        await putFile(created);
+        syncFilesState(sortFiles([...current, created]));
+      }
+
+      setModal(null);
+      const shortSha = result.commitSha.slice(0, 7);
+      showNotice(
+        'info',
+        `Committed ${result.path} (${shortSha}) to ${result.repo.owner}/${result.repo.repo} (${result.repo.branch}).`
+      );
+    },
+    [flushPendingSaves, getCurrentFilesList, showNotice, syncFilesState]
   );
 
   const handleGitHubImportMerge = useCallback(
@@ -757,6 +795,7 @@ export default function App() {
           onExportZip={handleExportZip}
           onRequestImportGitHub={handleRequestImportGitHub}
           onRequestPushGitHub={handleRequestPushGitHub}
+          onRequestAndroidWorkflow={handleRequestAndroidWorkflow}
           isGitHubConnected={Boolean(githubConnection)}
           isBusy={isZipBusy}
         />
@@ -1130,6 +1169,17 @@ export default function App() {
           onClose={() => setModal(null)}
           onOpenImport={() => setModal({ type: 'github-import' })}
           onPushed={handleGitHubPushed}
+        />
+      )}
+
+      {/* Android APK workflow modal (Task 3 Part A) */}
+      {modal?.type === 'android-workflow' && githubConnection && (
+        <AndroidWorkflowModal
+          token={githubConnection.token}
+          linkedRepo={githubRepo}
+          onClose={() => setModal(null)}
+          onOpenImport={() => setModal({ type: 'github-import' })}
+          onCommitted={handleWorkflowCommitted}
         />
       )}
     </div>

@@ -84,3 +84,49 @@ export interface GitHubPushResult {
   filesPushed: number;
   filesDeleted: number;
 }
+
+export type GradleWrapperStatus = 'complete' | 'partial' | 'missing';
+
+export interface AndroidProjectCheck {
+  isAndroidGradleProject: boolean;
+  hasSettingsGradle: boolean;
+  hasRootBuildGradle: boolean;
+  hasModuleBuildGradle: boolean;
+  hasAndroidManifest: boolean;
+  wrapperStatus: GradleWrapperStatus;
+  hasGradlew: boolean;
+  hasWrapperJar: boolean;
+  hasWrapperProps: boolean;
+  detectedGradleVersion: string | null;
+  missingItems: string[];
+  notes: string[];
+}
+
+export interface ExistingWorkflowInfo {
+  path: string;
+  name: string | null;
+  buildsApk: boolean;
+  hasWorkflowDispatch: boolean;
+  uploadsArtifact: boolean;
+}
+
+export interface AndroidWorkflowInspection {
+  baseCommitSha: string;
+  baseTreeSha: string;
+  truncated: boolean;
+  project: AndroidProjectCheck;
+  workflows: ExistingWorkflowInfo[];
+  apkWorkflows: ExistingWorkflowInfo[];
+  proposedPath: string;
+  proposedContent: string;
+  proposedUsesWrapper: boolean;
+  proposedGradleVersion: string | null;
+}
+
+export interface WorkflowCommitResult {
+  repo: GitHubLinkedRepo;
+  commitSha: string;
+  path: string;
+  content: string;
+}
+

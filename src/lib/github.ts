@@ -1,4 +1,7 @@
 import type {
+  AndroidProjectCheck,
+  AndroidWorkflowInspection,
+  ExistingWorkflowInfo,
   GitHubBranch,
   GitHubImportProgress,
   GitHubImportResult,
@@ -7,7 +10,9 @@ import type {
   GitHubPushPreview,
   GitHubPushResult,
   GitHubRepo,
+  GradleWrapperStatus,
   ProjectFile,
+  WorkflowCommitResult,
 } from '../types.ts';
 import { normalizePath } from './language.ts';
 
@@ -902,5 +907,468 @@ export async function commitAndPushChanges(
     commitSha: newCommit.sha,
     filesPushed: filesToWrite.length,
     filesDeleted: filesToDelete.length,
+  };
+}
+
+const DEFAULT_FALLBACK_GRADLE_VERSION = '8.9';
+const MAX_WORKFLOW_FILES_TO_SCAN = 20;
+
+function stripYamlComments(yaml: string): string {
+  return yaml
+    .split(/\r?\n/)
+    .map((line) => (/^\s*#/.test(line) ? '' : line))
+    .join('\n');
+}
+
+function parseWorkflowName(yaml: string): string | null {
+  const match = yaml.match(/^\s*name:\s*['"]?([^'"\r\n#]+?)['"]?\s*(?:#.*)?$/m);
+  return match ? match[1].trim() || null : null;
+}
+
+function analyzeWorkflowYaml(path: string, rawYaml: string): ExistingWorkflowInfo {
+  const cleaned = stripYamlComments(rawYaml);
+  const buildsApk =
+    /\bassemble(?:debug|release|[a-z0-9_]*debug|[a-z0-9_]*release)\b/i.test(cleaned) ||
+    /\.apk\b/i.test(cleaned) ||
+    /(?:gradlew|gradle)\s+[^\r\n]*\bassemble\b/i.test(cleaned);
+  const hasWorkflowDispatch = /^\s*workflow_dispatch\s*:/m.test(cleaned);
+  const uploadsArtifact = /actions\/upload-artifact\b/i.test(cleaned);
+
+  return {
+    path,
+    name: parseWorkflowName(rawYaml),
+    buildsApk,
+    hasWorkflowDispatch,
+    uploadsArtifact,
+  };
+}
+
+function parseGradleVersionFromProps(propsText: string): string | null {
+  const match = propsText.match(
+    /distributionUrl\s*=[^\r\n]*gradle-([0-9]+\.[0-9]+(?:\.[0-9]+)?)-(?:bin|all)\.zip/i
+  );
+  if (!match) return null;
+  const version = match[1];
+  return /^\d+\.\d+(?:\.\d+)?$/.test(version) ? version : null;
+}
+
+function buildProposedApkWorkflowYaml(
+  usesWrapper: boolean,
+  gradleVersion: string | null
+): string {
+  const versionToUse = gradleVersion ?? DEFAULT_FALLBACK_GRADLE_VERSION;
+  const commonHeader = `name: Build Debug APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-debug-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"`;
+
+  const gradleSteps = usesWrapper
+    ? `
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x ./gradlew
+
+      - name: Build debug APK
+        run: ./gradlew assembleDebug --no-daemon`
+    : `
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "${versionToUse}"
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon`;
+
+  const uploadStep = `
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-apk
+          path: "**/build/outputs/apk/debug/*.apk"
+          if-no-files-found: error
+`;
+
+  return `${commonHeader}\n${gradleSteps}\n${uploadStep}`;
+}
+
+function pickWorkflowPath(existingPathsLower: Set<string>): string {
+  const base = '.github/workflows/build-debug-apk.yml';
+  if (!existingPathsLower.has(base)) return base;
+  for (let i = 2; i <= 20; i++) {
+    const candidate = `.github/workflows/build-debug-apk-${i}.yml`;
+    if (!existingPathsLower.has(candidate)) return candidate;
+  }
+  return `.github/workflows/build-debug-apk-${Date.now()}.yml`;
+}
+
+async function fetchBlobText(
+  rawToken: string,
+  safeOwner: string,
+  safeRepo: string,
+  sha: string
+): Promise<string | null> {
+  const blob = await githubGetJson<{ content?: unknown; encoding?: unknown }>(
+    rawToken,
+    `/repos/${safeOwner}/${safeRepo}/git/blobs/${encodeURIComponent(sha)}`
+  );
+  if (blob.encoding !== 'base64' || typeof blob.content !== 'string') {
+    return null;
+  }
+  const bytes = decodeBase64ToBytes(blob.content);
+  return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+}
+
+export async function inspectAndroidWorkflows(
+  rawToken: string,
+  linkedRepo: GitHubLinkedRepo
+): Promise<AndroidWorkflowInspection> {
+  const { owner, repo, branch } = linkedRepo;
+  const safeOwner = encodeURIComponent(owner);
+  const safeRepo = encodeURIComponent(repo);
+
+  const headCommitSha = await fetchBranchHeadSha(rawToken, owner, repo, branch);
+
+  const commitData = await githubGetJson<{ tree?: { sha?: unknown } }>(
+    rawToken,
+    `/repos/${safeOwner}/${safeRepo}/git/commits/${encodeURIComponent(headCommitSha)}`
+  );
+  const baseTreeSha = commitData.tree?.sha;
+  if (typeof baseTreeSha !== 'string' || !baseTreeSha) {
+    throw new Error('Could not read the repository tree for this branch.');
+  }
+
+  const treeResponse = await githubGetJson<{ tree?: unknown; truncated?: unknown }>(
+    rawToken,
+    `/repos/${safeOwner}/${safeRepo}/git/trees/${encodeURIComponent(baseTreeSha)}?recursive=1`
+  );
+
+  const rawEntries = Array.isArray(treeResponse.tree)
+    ? (treeResponse.tree as GitTreeEntry[])
+    : [];
+  const truncated = treeResponse.truncated === true;
+
+  const blobsByLower = new Map<string, { path: string; sha: string; size?: number }>();
+  const workflowEntries: Array<{ path: string; sha: string }> = [];
+  let hasModuleBuildGradle = false;
+  let hasAndroidManifest = false;
+
+  for (const entry of rawEntries) {
+    if (entry.type !== 'blob') continue;
+    if (typeof entry.path !== 'string' || typeof entry.sha !== 'string') continue;
+
+    const cleanPath = normalizePath(entry.path);
+    if (!isSafeRelativePath(cleanPath)) continue;
+
+    const lower = cleanPath.toLowerCase();
+    blobsByLower.set(lower, { path: cleanPath, sha: entry.sha, size: entry.size });
+
+    if (
+      /^\.github\/workflows\/[^/]+\.(?:ya?ml)$/i.test(cleanPath) &&
+      workflowEntries.length < MAX_WORKFLOW_FILES_TO_SCAN
+    ) {
+      workflowEntries.push({ path: cleanPath, sha: entry.sha });
+    }
+
+    if (/^[^/]+\/build\.gradle(?:\.kts)?$/i.test(cleanPath)) {
+      hasModuleBuildGradle = true;
+    }
+
+    if (/(?:^|\/)androidmanifest\.xml$/i.test(cleanPath)) {
+      hasAndroidManifest = true;
+    }
+  }
+
+  const hasSettingsGradle =
+    blobsByLower.has('settings.gradle') || blobsByLower.has('settings.gradle.kts');
+  const hasRootBuildGradle =
+    blobsByLower.has('build.gradle') || blobsByLower.has('build.gradle.kts');
+
+  const hasGradlew = blobsByLower.has('gradlew');
+  const hasWrapperJar = blobsByLower.has('gradle/wrapper/gradle-wrapper.jar');
+  const wrapperPropsBlob = blobsByLower.get('gradle/wrapper/gradle-wrapper.properties');
+  const hasWrapperProps = Boolean(wrapperPropsBlob);
+
+  let wrapperStatus: GradleWrapperStatus = 'missing';
+  if (hasGradlew && hasWrapperJar && hasWrapperProps) {
+    wrapperStatus = 'complete';
+  } else if (hasGradlew || hasWrapperJar || hasWrapperProps) {
+    wrapperStatus = 'partial';
+  }
+
+  let detectedGradleVersion: string | null = null;
+  if (wrapperPropsBlob && (wrapperPropsBlob.size ?? 0) <= 64_000) {
+    try {
+      const propsText = await fetchBlobText(
+        rawToken,
+        safeOwner,
+        safeRepo,
+        wrapperPropsBlob.sha
+      );
+      if (propsText) {
+        detectedGradleVersion = parseGradleVersionFromProps(propsText);
+      }
+    } catch {
+      // Optional detail; fallback version will be used with a clear note
+    }
+  }
+
+  const hasGradleFiles = hasSettingsGradle || hasRootBuildGradle || hasModuleBuildGradle;
+  const isAndroidGradleProject = hasGradleFiles && hasAndroidManifest;
+
+  const missingItems: string[] = [];
+  const notes: string[] = [];
+
+  if (!hasGradleFiles) {
+    missingItems.push('Gradle project files (settings.gradle / build.gradle) at the repository root');
+  } else {
+    if (!hasSettingsGradle) {
+      missingItems.push('settings.gradle or settings.gradle.kts at the repository root');
+    }
+    if (!hasRootBuildGradle && !hasModuleBuildGradle) {
+      missingItems.push('build.gradle or build.gradle.kts');
+    }
+  }
+
+  if (!hasAndroidManifest) {
+    missingItems.push('AndroidManifest.xml');
+  }
+
+  if (wrapperStatus === 'complete') {
+    notes.push(
+      detectedGradleVersion
+        ? `Gradle wrapper found (Gradle ${detectedGradleVersion}). The workflow uses ./gradlew assembleDebug.`
+        : 'Gradle wrapper found. The workflow uses ./gradlew assembleDebug.'
+    );
+  } else if (wrapperStatus === 'partial') {
+    const missingWrapperParts: string[] = [];
+    if (!hasGradlew) missingWrapperParts.push('gradlew');
+    if (!hasWrapperJar) missingWrapperParts.push('gradle/wrapper/gradle-wrapper.jar');
+    if (!hasWrapperProps) missingWrapperParts.push('gradle/wrapper/gradle-wrapper.properties');
+    missingItems.push(`Incomplete Gradle wrapper (missing: ${missingWrapperParts.join(', ')})`);
+    notes.push(
+      detectedGradleVersion
+        ? `Using gradle/actions/setup-gradle with Gradle ${detectedGradleVersion} because the wrapper is incomplete.`
+        : `Using gradle/actions/setup-gradle with Gradle ${DEFAULT_FALLBACK_GRADLE_VERSION} because the wrapper is incomplete. Change gradle-version if your project needs a different version.`
+    );
+  } else {
+    notes.push(
+      `No Gradle wrapper found (gradlew, gradle/wrapper/gradle-wrapper.jar, gradle/wrapper/gradle-wrapper.properties). The proposed workflow installs Gradle ${DEFAULT_FALLBACK_GRADLE_VERSION} via gradle/actions/setup-gradle. Adjust gradle-version if your Android Gradle Plugin requires another version.`
+    );
+  }
+
+  if (truncated) {
+    notes.push('This repository is very large, so GitHub only returned part of the file tree.');
+  }
+
+  const workflows: ExistingWorkflowInfo[] = [];
+  for (const wf of workflowEntries) {
+    try {
+      const yaml = await fetchBlobText(rawToken, safeOwner, safeRepo, wf.sha);
+      if (yaml !== null) {
+        workflows.push(analyzeWorkflowYaml(wf.path, yaml));
+      }
+    } catch {
+      workflows.push({
+        path: wf.path,
+        name: null,
+        buildsApk: false,
+        hasWorkflowDispatch: false,
+        uploadsArtifact: false,
+      });
+    }
+  }
+
+  workflows.sort((a, b) =>
+    a.path.localeCompare(b.path, undefined, { numeric: true, sensitivity: 'base' })
+  );
+
+  const apkWorkflows = workflows.filter((w) => w.buildsApk);
+  const existingWorkflowPathsLower = new Set(workflows.map((w) => w.path.toLowerCase()));
+  const proposedUsesWrapper = wrapperStatus === 'complete';
+  const proposedGradleVersion = proposedUsesWrapper
+    ? detectedGradleVersion
+    : (detectedGradleVersion ?? DEFAULT_FALLBACK_GRADLE_VERSION);
+  const proposedPath = pickWorkflowPath(existingWorkflowPathsLower);
+  const proposedContent = buildProposedApkWorkflowYaml(
+    proposedUsesWrapper,
+    proposedGradleVersion
+  );
+
+  const project: AndroidProjectCheck = {
+    isAndroidGradleProject,
+    hasSettingsGradle,
+    hasRootBuildGradle,
+    hasModuleBuildGradle,
+    hasAndroidManifest,
+    wrapperStatus,
+    hasGradlew,
+    hasWrapperJar,
+    hasWrapperProps,
+    detectedGradleVersion,
+    missingItems,
+    notes,
+  };
+
+  return {
+    baseCommitSha: headCommitSha,
+    baseTreeSha,
+    truncated,
+    project,
+    workflows,
+    apkWorkflows,
+    proposedPath,
+    proposedContent,
+    proposedUsesWrapper,
+    proposedGradleVersion,
+  };
+}
+
+export async function commitWorkflowFile(
+  rawToken: string,
+  linkedRepo: GitHubLinkedRepo,
+  baseCommitSha: string,
+  baseTreeSha: string,
+  workflowPath: string,
+  content: string,
+  commitMessage: string
+): Promise<WorkflowCommitResult> {
+  const { owner, repo, branch } = linkedRepo;
+  const safeOwner = encodeURIComponent(owner);
+  const safeRepo = encodeURIComponent(repo);
+  const refPath = encodeRefPath(branch);
+  const cleanPath = normalizePath(workflowPath);
+
+  if (!/^\.github\/workflows\/[^/]+\.(?:ya?ml)$/i.test(cleanPath)) {
+    throw new Error('Workflow file path must be inside .github/workflows/.');
+  }
+
+  const latestHeadSha = await fetchBranchHeadSha(rawToken, owner, repo, branch);
+  if (latestHeadSha !== baseCommitSha) {
+    throw new Error(
+      'The remote branch has changed on GitHub. Commit stopped to avoid overwriting remote work (force-push is disabled). Check again to sync.'
+    );
+  }
+
+  const wrapPermissionError = (err: unknown): Error => {
+    if (
+      err instanceof GitHubApiError &&
+      err.status === 403 &&
+      err.rateLimitWaitMs === null
+    ) {
+      return new Error(
+        'GitHub denied writing to .github/workflows/. On your fine-grained token, enable both "Contents: Read and write" and "Workflows: Read and write", then try again.'
+      );
+    }
+    return err instanceof Error ? err : new Error('Could not commit workflow file.');
+  };
+
+  let createdBlob: { sha?: unknown };
+  try {
+    createdBlob = await githubRequestJson<{ sha?: unknown }>(
+      rawToken,
+      'POST',
+      `/repos/${safeOwner}/${safeRepo}/git/blobs`,
+      {
+        content: encodeUtf8ToBase64(content),
+        encoding: 'base64',
+      }
+    );
+  } catch (err) {
+    throw wrapPermissionError(err);
+  }
+
+  if (typeof createdBlob.sha !== 'string' || !createdBlob.sha) {
+    throw new Error('GitHub did not return a blob ID for the workflow file.');
+  }
+
+  let newTree: { sha?: unknown };
+  try {
+    newTree = await githubRequestJson<{ sha?: unknown }>(
+      rawToken,
+      'POST',
+      `/repos/${safeOwner}/${safeRepo}/git/trees`,
+      {
+        base_tree: baseTreeSha,
+        tree: [
+          {
+            path: cleanPath,
+            mode: '100644',
+            type: 'blob',
+            sha: createdBlob.sha,
+          },
+        ],
+      }
+    );
+  } catch (err) {
+    throw wrapPermissionError(err);
+  }
+
+  if (typeof newTree.sha !== 'string' || !newTree.sha) {
+    throw new Error('GitHub did not return a tree ID for this commit.');
+  }
+
+  let newCommit: { sha?: unknown };
+  try {
+    newCommit = await githubRequestJson<{ sha?: unknown }>(
+      rawToken,
+      'POST',
+      `/repos/${safeOwner}/${safeRepo}/git/commits`,
+      {
+        message: commitMessage.trim() || 'Add GitHub Actions workflow to build debug APK',
+        tree: newTree.sha,
+        parents: [baseCommitSha],
+      }
+    );
+  } catch (err) {
+    throw wrapPermissionError(err);
+  }
+
+  if (typeof newCommit.sha !== 'string' || !newCommit.sha) {
+    throw new Error('GitHub did not return a commit ID.');
+  }
+
+  try {
+    await githubRequestJson<unknown>(
+      rawToken,
+      'PATCH',
+      `/repos/${safeOwner}/${safeRepo}/git/refs/heads/${refPath}`,
+      {
+        sha: newCommit.sha,
+        force: false,
+      }
+    );
+  } catch (err) {
+    if (err instanceof GitHubApiError && err.status === 422) {
+      throw new Error(
+        'The remote branch changed while committing. Commit stopped to avoid overwriting remote work (force-push is disabled). Check again to sync.'
+      );
+    }
+    throw wrapPermissionError(err);
+  }
+
+  return {
+    repo: { owner, repo, branch, commitSha: newCommit.sha },
+    commitSha: newCommit.sha,
+    path: cleanPath,
+    content,
   };
 }
